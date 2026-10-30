@@ -107,8 +107,10 @@ class VoiceRuleEngine:
             return signals
 
         def _add(rule_id: str, signal_type: str, value, value_text: str,
-                 confidence: float, metadata: dict = None):
-            """Helper: apply profile gating, confidence multiplier, and renaming."""
+                 confidence: float, metadata: dict = None,
+                 start_ms: Optional[int] = None, end_ms: Optional[int] = None):
+            """Helper: apply profile gating, confidence multiplier, and renaming.
+            start_ms/end_ms override the window bounds for point events."""
             if profile and profile.is_gated(rule_id):
                 return
             conf = confidence
@@ -117,7 +119,9 @@ class VoiceRuleEngine:
             renamed = profile.rename_signal(value_text) if profile else value_text
             signals.append(_make_signal(
                 speaker_id, signal_type, value, renamed, conf,
-                window_start, window_end, metadata or {},
+                window_start if start_ms is None else start_ms,
+                window_end if end_ms is None else end_ms,
+                metadata or {},
             ))
 
         # ── VOICE-STRESS-01: Composite Vocal Stress Score ──
@@ -265,7 +269,8 @@ class VoiceRuleEngine:
                     _add("VOICE-INT-01", "interruption_event",
                          isig["value"], isig["value_text"],
                          isig["confidence_raw"] * cal_conf,
-                         isig.get("evidence", {}))
+                         isig.get("evidence", {}),
+                         start_ms=isig["window_start_ms"], end_ms=isig["window_end_ms"])
 
         # ── AGITATED-TONE-01: Agitated/High-Arousal Tone (interrogation_video only) ──
         if profile and getattr(profile, "content_type", None) == "interrogation_video":
@@ -691,10 +696,15 @@ class VoiceRuleEngine:
             return None
 
         f0_var_delta = self.cal.compute_delta(f.get("f0_variance", 0), b.f0_variance) if b.f0_variance > 0 else 0
+        # Like-for-like: this window's dynamic range vs the speaker's baseline
+        # dynamic range (comparing a positive dB range to the negative mean
+        # energy made the delta meaningless). Term skipped when no baseline.
         energy_range_current = f.get("energy_dynamic_range_db", 0)
-        # Use energy_rms_db as proxy for energy range baseline if no explicit baseline
-        energy_range_baseline = b.energy_rms_db  # Approximate: compare dynamic range to mean energy
-        energy_range_delta = self.cal.compute_delta(energy_range_current, energy_range_baseline) if energy_range_baseline != 0 else 0
+        energy_range_baseline = b.energy_dynamic_range_db
+        energy_range_delta = (
+            self.cal.compute_delta(energy_range_current, energy_range_baseline)
+            if energy_range_baseline > 0 else 0
+        )
         rate_delta = self.cal.compute_delta(f.get("speech_rate_wpm", 0), b.speech_rate_wpm) if b.speech_rate_wpm > 0 else 0
 
         score = 0.0
@@ -1177,11 +1187,20 @@ class VoiceRuleEngine:
         that's an interruption. If the interrupting segment has <= 2 words,
         it's a backchannel (skip).
 
+        Emitted once per interruption: only in the INTERRUPTER's window whose
+        event slot (event_slot_start_ms..event_slot_end_ms, see the feature
+        extractor) contains the overlap start. Scanning the whole transcript
+        from every window used to emit each interruption 2-3× per speaker and
+        to attribute it to the interrupted speaker too.
+
         Returns:
             List of signal dicts, or None if no interruptions found.
         """
         if not transcript_segments or len(transcript_segments) < 2:
             return None
+        window_speaker = f.get("speaker_id")
+        slot_start = f.get("event_slot_start_ms", f.get("window_start_ms", 0))
+        slot_end = f.get("event_slot_end_ms", f.get("window_end_ms", 0))
 
         # Sort all segments by start time
         sorted_segs = sorted(transcript_segments, key=lambda s: s["start_ms"])
@@ -1191,8 +1210,12 @@ class VoiceRuleEngine:
             seg_a = sorted_segs[i]
             seg_b = sorted_segs[i + 1]
 
-            # Must be different speakers
+            # Must be different speakers, and this window must be the interrupter's
             if seg_a.get("speaker") == seg_b.get("speaker"):
+                continue
+            if window_speaker is not None and seg_b.get("speaker") != window_speaker:
+                continue
+            if not (slot_start <= seg_b["start_ms"] < slot_end):
                 continue
 
             # Check overlap: seg_b starts before seg_a ends

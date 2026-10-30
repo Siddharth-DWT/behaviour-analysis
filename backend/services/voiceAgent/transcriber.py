@@ -395,6 +395,9 @@ class Transcriber:
         self._entity_detection = entity_detection
         self._tmp_wav = None  # Track temp WAV for cleanup
         self._tmp_cloud_audio = None  # Track temp cloud audio extract for cleanup
+        # Per-call output: without this reset the previous session's embeddings
+        # were returned (and the MFCC fallback below never ran).
+        self._last_speaker_embeddings = {}
 
         try:
             # Cloud backends (AssemblyAI, Deepgram) must receive audio-only, not video.
@@ -422,53 +425,50 @@ class Transcriber:
             if self._audio_data is None:
                 self._load_audio_cached(audio_path)
 
-            # model_preference overrides the normal backend cascade.
-            # Falls back to auto cascade if the preferred backend is unavailable.
-            result = None
-            if model_preference == "assemblyai":
-                if self._use_assemblyai:
-                    result = self._transcribe_assemblyai(cloud_path)
-                else:
-                    logger.warning("model_preference=assemblyai requested but AssemblyAI not configured — using auto")
-            elif model_preference == "deepgram":
-                if self._use_deepgram:
-                    result = self._transcribe_deepgram(cloud_path)
-                else:
-                    logger.warning("model_preference=deepgram requested but Deepgram not configured — using auto")
-            elif model_preference == "whisper":
-                need_diarize = self._run_diarization or self._run_behavioural
-                if need_diarize and self._use_whisper_pyannote:
-                    result = self._transcribe_whisper_pyannote(_local_path())
-                elif self._use_external:
-                    result = self._transcribe_external(_local_path())
-                else:
-                    result = self._transcribe_local(_local_path())
-            elif model_preference == "parakeet":
-                if self._use_parakeet:
-                    result = self._transcribe_parakeet(cloud_path)
-                else:
-                    logger.warning("model_preference=parakeet requested but Parakeet not configured — using auto")
+            # Auto cascade (default):
+            #   1. AssemblyAI (Universal-3.5 Pro — transcription + diarization, one call)
+            #   2. Parakeet + NeMo (/transcribe + GPU /diarize — fast, GPU)
+            #   3. Deepgram (Nova-3 — transcription + diarization, one call)
+            #   4. Whisper+NeMo combined (/transcribe-diarize — GPU, best accuracy)
+            #   5. External Whisper + local diarize cascade
+            #   6. Local faster-whisper + local diarize (CPU, last resort)
+            # Each backend returns None on failure and the next one is tried
+            # with ITS input: cloud backends get the extracted audio (cloud_path),
+            # GPU/local backends get a 16 kHz mono WAV (_local_path()). A failure
+            # only affects this call — it no longer disables the backend for
+            # every later session.
+            # (name, enabled, method, takes_cloud_audio)
+            cascade = [
+                ("assemblyai", self._use_assemblyai, self._transcribe_assemblyai, True),
+                ("parakeet", self._use_parakeet, self._transcribe_parakeet, True),
+                ("deepgram", self._use_deepgram, self._transcribe_deepgram, True),
+                ("whisper", self._use_whisper_pyannote and (self._run_diarization or self._run_behavioural),
+                 self._transcribe_whisper_pyannote, False),
+                ("whisper", self._use_external, self._transcribe_external, False),
+            ]
+            if model_preference == "whisper":
+                # Explicit Whisper request with no GPU Whisper → local Whisper,
+                # not a different provider.
+                cascade.append(("whisper", True, self._transcribe_local, False))
+            # model_preference moves the preferred backend(s) to the front; if
+            # unavailable or failing, the normal cascade continues.
+            if model_preference:
+                preferred = [c for c in cascade if c[0] == model_preference]
+                if preferred and not any(c[1] for c in preferred):
+                    logger.warning(
+                        "model_preference=%s requested but not configured — using auto", model_preference,
+                    )
+                cascade = preferred + [c for c in cascade if c[0] != model_preference]
 
+            result = None
+            for _name, enabled, method, takes_cloud in cascade:
+                if not enabled:
+                    continue
+                result = method(cloud_path if takes_cloud else _local_path())
+                if result is not None:
+                    break
             if result is None:
-                # Auto cascade (default):
-                #   1. AssemblyAI (Universal-3.5 Pro — transcription + diarization, one call)
-                #   2. Parakeet + NeMo (/transcribe + GPU /diarize — fast, GPU)
-                #   3. Deepgram (Nova-3 — transcription + diarization, one call)
-                #   4. Whisper+NeMo combined (/transcribe-diarize — GPU, best accuracy)
-                #   5. External Whisper + local diarize cascade
-                #   6. Local faster-whisper + local diarize (CPU, last resort)
-                if self._use_assemblyai:
-                    result = self._transcribe_assemblyai(cloud_path)
-                elif self._use_parakeet:
-                    result = self._transcribe_parakeet(cloud_path)
-                elif self._use_deepgram:
-                    result = self._transcribe_deepgram(cloud_path)
-                elif self._use_whisper_pyannote:
-                    result = self._transcribe_whisper_pyannote(_local_path())
-                elif self._use_external:
-                    result = self._transcribe_external(_local_path())
-                else:
-                    result = self._transcribe_local(_local_path())
+                result = self._transcribe_local(_local_path())
 
             # When diarization is disabled, collapse all speakers to Speaker_0
             if not self._run_diarization and result:
@@ -628,7 +628,7 @@ class Transcriber:
     # PARAKEET BACKEND (fast transcription + separate diarize cascade)
     # ═══════════════════════════════════════════════════════════
 
-    def _transcribe_parakeet(self, audio_path: str) -> dict:
+    def _transcribe_parakeet(self, audio_path: str) -> Optional[dict]:
         """
         Transcribe via Parakeet TDT 0.6B v2 (174x realtime), then run
         diarize cascade for speaker labels.
@@ -641,14 +641,7 @@ class Transcriber:
             result = self._parakeet_client.transcribe(audio_path)
         except Exception as e:
             logger.error(f"Parakeet failed: {e}. Falling back to next backend.")
-            self._use_parakeet = False
-            if self._use_assemblyai:
-                return self._transcribe_assemblyai(audio_path)
-            elif self._use_whisper_pyannote:
-                return self._transcribe_whisper_pyannote(audio_path)
-            elif self._use_deepgram:
-                return self._transcribe_deepgram(audio_path)
-            return self._transcribe_local(audio_path)
+            return None
 
         segments = result.get("segments", [])
         segments = self._strip_hallucinations(segments)
@@ -684,7 +677,7 @@ class Transcriber:
     # WHISPER+PYANNOTE COMBINED (single GPU call, no mapping)
     # ═══════════════════════════════════════════════════════════
 
-    def _transcribe_whisper_pyannote(self, audio_path: str) -> dict:
+    def _transcribe_whisper_pyannote(self, audio_path: str) -> Optional[dict]:
         """
         Transcribe + diarize via combined Whisper+Pyannote GPU endpoint.
         Single call returns segments with per-word speaker labels.
@@ -730,16 +723,7 @@ class Transcriber:
             result = resp.json()
         except Exception as e:
             logger.error(f"Whisper+NeMo combined failed: {e}. Falling back to next backend.")
-            self._use_whisper_pyannote = False
-            if self._use_parakeet:
-                return self._transcribe_parakeet(audio_path)
-            elif self._use_assemblyai:
-                return self._transcribe_assemblyai(audio_path)
-            elif self._use_deepgram:
-                return self._transcribe_deepgram(audio_path)
-            elif self._use_external:
-                return self._transcribe_external(audio_path)
-            return self._transcribe_local(audio_path)
+            return None
 
         # Convert response to NEXUS format
         # Response has: segments[{speaker, start, end, text, words}], speakers, duration
@@ -804,7 +788,7 @@ class Transcriber:
     # ASSEMBLYAI BACKEND (transcription + diarization in one call)
     # ═══════════════════════════════════════════════════════════
 
-    def _transcribe_assemblyai(self, audio_path: str) -> dict:
+    def _transcribe_assemblyai(self, audio_path: str) -> Optional[dict]:
         """
         Transcribe via AssemblyAI Universal-3.5 Pro — transcribes first,
         then diarizes, all in one API call.
@@ -842,14 +826,7 @@ class Transcriber:
                 result = self._assemblyai_client.transcribe_and_diarize(audio_path)
         except Exception as e:
             logger.error(f"AssemblyAI failed: {e}. Falling back to next backend.")
-            self._use_assemblyai = False
-            if self._use_parakeet:
-                return self._transcribe_parakeet(audio_path)
-            elif self._use_whisper_pyannote:
-                return self._transcribe_whisper_pyannote(audio_path)
-            elif self._use_deepgram:
-                return self._transcribe_deepgram(audio_path)
-            return self._transcribe_local(audio_path)
+            return None
 
         segments = result.get("segments", [])
         segments = self._strip_hallucinations(segments)
@@ -875,7 +852,7 @@ class Transcriber:
     # DEEPGRAM BACKEND (own transcription + diarization in one call)
     # ═══════════════════════════════════════════════════════════
 
-    def _transcribe_deepgram(self, audio_path: str) -> dict:
+    def _transcribe_deepgram(self, audio_path: str) -> Optional[dict]:
         """
         Transcribe via Deepgram Nova-3 — returns its own transcript with
         speaker labels and word-level timestamps. No cross-provider mapping.
@@ -899,10 +876,7 @@ class Transcriber:
             result = self._deepgram_client.transcribe(audio_path, **dg_kwargs)
         except Exception as e:
             logger.error(f"Deepgram failed: {e}. Falling back to next backend.")
-            self._use_deepgram = False
-            if self._use_external:
-                return self._transcribe_external(audio_path)
-            return self._transcribe_local(audio_path)
+            return None
 
         segments = result.get("segments", [])
         segments = self._strip_hallucinations(segments)

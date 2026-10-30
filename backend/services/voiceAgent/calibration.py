@@ -95,6 +95,12 @@ class CalibrationModule:
         energy_values = [f["energy_rms_db"] for f in cal_features if f.get("energy_rms_db", 0) != 0]
         if energy_values:
             baseline.energy_rms_db = float(np.mean(energy_values))
+        range_values = [
+            f["energy_dynamic_range_db"] for f in cal_features
+            if f.get("energy_dynamic_range_db", 0) > 0
+        ]
+        if range_values:
+            baseline.energy_dynamic_range_db = float(np.mean(range_values))
         
         # ── Voice quality baselines ──
         jitter_values = [f["jitter_local_pct"] for f in cal_features if f.get("jitter_local_pct", 0) > 0]

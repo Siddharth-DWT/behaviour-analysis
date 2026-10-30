@@ -46,6 +46,7 @@ class SpeakerBaseline:
     # Prosody
     speech_rate_wpm: float = 0.0    # Words per minute
     energy_rms_db: float = 0.0      # RMS energy (dB)
+    energy_dynamic_range_db: float = 0.0  # Per-window energy dynamic range (dB); 0 = unknown
 
     # Voice quality
     jitter_pct: float = 0.0         # Jitter local %

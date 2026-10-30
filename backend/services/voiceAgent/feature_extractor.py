@@ -88,6 +88,7 @@ class VoiceFeatureExtractor:
         window_samples = int(WINDOW_SIZE_SEC * sr)
         hop_samples = int(HOP_SIZE_SEC * sr)
 
+        last_grid_start = max(0, (len(y) - window_samples) // hop_samples * hop_samples)
         for win_start_sample in range(0, len(y) - window_samples + 1, hop_samples):
             win_end_sample = win_start_sample + window_samples
             win_start_ms = int(win_start_sample / sr * 1000)
@@ -125,6 +126,15 @@ class VoiceFeatureExtractor:
                 )
                 features["window_end_ms"] = min(
                     max(s["end_ms"] for s in win_segments), win_end_ms
+                )
+                # Event slot: windows overlap by 50%, so an instantaneous event
+                # (an interruption start) lies in 2-3 windows. Each window owns
+                # only [grid_start, grid_start + hop); the final grid window owns
+                # the tail up to its end. Every instant belongs to exactly one slot.
+                features["event_slot_start_ms"] = win_start_ms
+                features["event_slot_end_ms"] = (
+                    win_end_ms if win_start_sample >= last_grid_start
+                    else int((win_start_sample + hop_samples) / sr * 1000)
                 )
                 speaker_features.append(features)
 
@@ -374,20 +384,40 @@ class VoiceFeatureExtractor:
         win_start_ms: int, win_end_ms: int
     ) -> dict:
         """
-        Detect pauses within speaker's speech.
+        Detect hesitation pauses within this speaker's own speech.
         Goldman-Eisler (1968): pauses > 250ms are hesitation pauses.
+
+        Pauses are gaps between consecutive WORDS inside the speaker's segments,
+        clipped to this window (word times are seconds). Gaps between the
+        speaker's consecutive segments are, with one segment per turn, the other
+        speaker talking — not hesitation — so they are used only when no segment
+        carries word timings (backends without word timestamps).
         """
         pauses = []
         sorted_segs = sorted(segments, key=lambda s: s["start_ms"])
-        
-        for i in range(len(sorted_segs) - 1):
-            gap_start = sorted_segs[i]["end_ms"]
-            gap_end = sorted_segs[i + 1]["start_ms"]
-            gap_ms = gap_end - gap_start
-            
-            if 250 < gap_ms < 10000:  # 250ms - 10s = meaningful pause
-                pauses.append(gap_ms)
-        
+
+        have_words = False
+        for seg in sorted_segs:
+            words = [w for w in (seg.get("words") or []) if w.get("start") is not None]
+            if len(words) < 2:
+                continue
+            have_words = True
+            words.sort(key=lambda w: w["start"])
+            for a, b in zip(words, words[1:]):
+                gap_start = int(float(a.get("end", a["start"])) * 1000)
+                gap_end = int(float(b["start"]) * 1000)
+                if gap_start < win_start_ms or gap_end > win_end_ms:
+                    continue
+                gap_ms = gap_end - gap_start
+                if 250 < gap_ms < 10000:  # 250ms - 10s = meaningful pause
+                    pauses.append(gap_ms)
+
+        if not have_words:
+            for i in range(len(sorted_segs) - 1):
+                gap_ms = sorted_segs[i + 1]["start_ms"] - sorted_segs[i]["end_ms"]
+                if 250 < gap_ms < 10000:
+                    pauses.append(gap_ms)
+
         total_window_ms = win_end_ms - win_start_ms
         total_pause_ms = sum(pauses) if pauses else 0
         

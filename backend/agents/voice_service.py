@@ -11,6 +11,7 @@ startup() calls warm_up() which loads Whisper into memory.
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import logging
 import os
@@ -103,7 +104,7 @@ class VoiceAgentService(BaseAgentService):
         # transcribe() blocks (cloud upload + polling, or local Whisper); run it in
         # the pool so /quick-transcribe doesn't stall the event loop.
         transcribe = functools.partial(
-            self._transcriber.transcribe,
+            copy.copy(self._transcriber).transcribe,   # per-call state isolation (see _analyse_core)
             str(file_path),
             num_speakers=request.num_speakers,
             language=getattr(tc, "language", None) if tc else None,
@@ -291,7 +292,13 @@ class VoiceAgentService(BaseAgentService):
             "[%s] Step 1: Transcribing (num_speakers=%s, meeting_type=%s)",
             session_id, request.num_speakers, meeting_type,
         )
-        transcript = self._transcriber.transcribe(
+        # Per-request shallow copy: the Transcriber keeps per-call state on self
+        # (_num_speakers, _audio_data, _last_speaker_embeddings, temp paths, …) and
+        # the pool runs several sessions at once. The copy shares the heavy
+        # clients/models but owns its attributes, so sessions can't overwrite
+        # each other's state or read each other's speaker embeddings.
+        tr = copy.copy(self._transcriber)
+        transcript = tr.transcribe(
             str(file_path),
             num_speakers=request.num_speakers,
             audio_data=None,   # WAV: _ensure_wav returns original path; non-WAV: ffmpeg inside _ensure_wav
@@ -345,7 +352,7 @@ class VoiceAgentService(BaseAgentService):
                 }
                 for sid in speakers
             ]
-            speaker_embeddings = getattr(self._transcriber, "_last_speaker_embeddings", None) or None
+            speaker_embeddings = getattr(tr, "_last_speaker_embeddings", None) or None
             _audio_loader.shutdown(wait=False)  # audio_data not needed in transcript-only mode
             return {
                 "transcript": transcript,
@@ -479,7 +486,7 @@ class VoiceAgentService(BaseAgentService):
         ]
 
         signal_dicts = [s if isinstance(s, dict) else s.to_dict() for s in all_signals]
-        speaker_embeddings = getattr(self._transcriber, "_last_speaker_embeddings", None) or None
+        speaker_embeddings = getattr(tr, "_last_speaker_embeddings", None) or None
 
         return {
             "transcript": transcript,
