@@ -24,13 +24,14 @@ from pydantic import BaseModel
 from starlette.requests import Request as StarletteRequest
 from starlette.responses import Response as StarletteResponse
 
-from core.auth import get_current_user, require_role, verify_access_token
+from core.auth import (
+    get_accessible_session, get_current_user, require_role, user_from_access_token,
+)
 from core.database import (
     DEV_ORG_ID,
     get_alerts,
     get_pool,
     get_report,
-    get_session,
     get_signals,
     get_transcript,
     insert_signals,
@@ -283,12 +284,14 @@ async def list_sessions_endpoint(
     session_type: Optional[str] = Query(default=None),
     current_user: dict = Depends(get_current_user),
 ):
-    """List sessions with pagination and optional filters."""
+    """List sessions with pagination and optional filters (own sessions; admins see all)."""
     try:
         sessions, total = await list_sessions(
+            org_id=current_user.get("org_id") or DEV_ORG_ID,
             limit=limit, offset=offset,
             status=status, meeting_type=meeting_type,
-            session_type=session_type, user_id=None,
+            session_type=session_type,
+            user_id=None if current_user.get("role") == "admin" else current_user["id"],
         )
     except Exception as exc:
         logger.error("Failed to list sessions: %s", exc)
@@ -302,17 +305,10 @@ async def list_sessions_endpoint(
 @router.get("/sessions/{session_id}")
 async def get_session_detail(
     session_id: str,
-    _: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Get session detail including signals, alerts, and unified states."""
-    try:
-        _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    session = await get_session(session_id)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    session = await get_accessible_session(session_id, current_user)
 
     signals = [s for s in await get_signals(session_id, limit=50000) if _should_display_signal(s)]
     session_alerts = await get_alerts(session_id)
@@ -344,17 +340,10 @@ async def get_session_signals(
     signal_type: Optional[str] = Query(default=None),
     limit: int = Query(default=100, ge=1, le=50000),
     offset: int = Query(default=0, ge=0),
-    _: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Get signals for a session with optional filtering."""
-    try:
-        _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    session = await get_session(session_id)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await get_accessible_session(session_id, current_user)
 
     signals = await get_signals(
         session_id, agent=agent, signal_type=signal_type, limit=limit, offset=offset
@@ -375,17 +364,10 @@ async def get_session_signals(
 async def get_session_report(
     session_id: str,
     regenerate: bool = Query(default=False),
-    _: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Get the narrative report for a session."""
-    try:
-        _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    session = await get_session(session_id)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await get_accessible_session(session_id, current_user)
 
     if not regenerate:
         existing = await get_report(session_id)
@@ -406,6 +388,7 @@ async def get_session_progress(
     redis_repo=Depends(get_redis_repo),
 ):
     """Return the current pipeline step for a session being processed."""
+    await get_accessible_session(session_id, current_user)
     state = await redis_repo.get_session_state(session_id)
     if state:
         return {"pipeline_step": state.get("current_step"), "status": state.get("status")}
@@ -417,17 +400,10 @@ async def get_session_progress(
 @router.get("/sessions/{session_id}/transcript")
 async def get_session_transcript(
     session_id: str,
-    _: dict = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
 ):
     """Get transcript segments for a session."""
-    try:
-        _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    session = await get_session(session_id)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await get_accessible_session(session_id, current_user)
 
     segments = await get_transcript(session_id)
     return {"session_id": session_id, "segments": segments, "count": len(segments)}
@@ -442,14 +418,7 @@ async def get_video_signals(
     pool=Depends(get_db_pool),
 ):
     """Return video + fusion signals for playback overlay, ordered by window start."""
-    try:
-        _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    session = await get_session(session_id, current_user.get("org_id") or DEV_ORG_ID)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await get_accessible_session(session_id, current_user)
 
     rows = await pool.fetch(
         """
@@ -626,14 +595,8 @@ async def get_video_speakers(
     pool=Depends(get_db_pool),
 ):
     """Return all speakers/faces in a video session with identity info."""
-    try:
-        sess_uuid = _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    session = await get_session(session_id, current_user.get("org_id") or DEV_ORG_ID)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await get_accessible_session(session_id, current_user)
+    sess_uuid = _uuid_module.UUID(session_id)
 
     rows = await pool.fetch("""
         SELECT DISTINCT ON (sp.speaker_label)
@@ -730,25 +693,7 @@ async def get_session_video(
     token: Optional[str] = Query(default=None),
 ):
     """Stream the session media file. Accepts JWT via header or ?token= for <video> elements."""
-    try:
-        _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    auth_token = token
-    if not auth_token:
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            auth_token = auth_header[7:]
-    if not auth_token:
-        raise HTTPException(401, "Unauthorized")
-
-    if not verify_access_token(auth_token):
-        raise HTTPException(401, "Invalid or expired token")
-
-    session = await get_session(session_id)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    session = await _session_for_media_request(request, session_id, token)
 
     media_url = session.get("media_url")
     if not media_url:
@@ -762,6 +707,25 @@ async def get_session_video(
     return FileResponse(str(video_path), media_type=media_type, headers={"Accept-Ranges": "bytes"})
 
 
+async def _session_for_media_request(
+    request: StarletteRequest, session_id: str, token: Optional[str],
+) -> dict:
+    """
+    Auth for media routes: <video> elements can't send headers, so the JWT may
+    come as ?token=. Resolves the user, then applies the same owner/admin check
+    as every other session route.
+    """
+    auth_token = token
+    if not auth_token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            auth_token = auth_header[7:]
+    if not auth_token:
+        raise HTTPException(401, "Unauthorized")
+    user = await user_from_access_token(auth_token)
+    return await get_accessible_session(session_id, user)
+
+
 # ── GET/HEAD /sessions/{id}/video/annotated ────────────────────────────────────
 
 @router.api_route("/sessions/{session_id}/video/annotated", methods=["GET", "HEAD"])
@@ -771,25 +735,7 @@ async def get_annotated_video(
     token: Optional[str] = Query(default=None),
 ):
     """Stream the landmark-annotated video produced by the video agent."""
-    try:
-        _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-
-    auth_token = token
-    if not auth_token:
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            auth_token = auth_header[7:]
-    if not auth_token:
-        raise HTTPException(401, "Unauthorized")
-
-    if not verify_access_token(auth_token):
-        raise HTTPException(401, "Invalid or expired token")
-
-    session = await get_session(session_id)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await _session_for_media_request(request, session_id, token)
 
     overlay_path = OVERLAY_DIR / f"{session_id}_annotated.webm"
     media_type = "video/webm"
@@ -828,16 +774,14 @@ async def identify_speaker(
     pool=Depends(get_db_pool),
 ):
     """Manually link a session speaker label to a registry entry."""
-    org_id = current_user.get("org_id", DEV_ORG_ID)
+    org_id = current_user.get("org_id") or DEV_ORG_ID
 
     speaker_label = body.get("speaker_label")
     if not speaker_label:
         raise HTTPException(400, "speaker_label required")
 
-    try:
-        sess_uuid = _uuid_module.UUID(session_id)
-    except ValueError:
-        raise HTTPException(400, "Invalid session_id")
+    await get_accessible_session(session_id, current_user)
+    sess_uuid = _uuid_module.UUID(session_id)
 
     registry_id = body.get("registry_id")
     if registry_id:
@@ -892,9 +836,7 @@ async def chat_with_session(
     """Ask a question about a session's analysis using RAG + GraphRAG."""
     import asyncio
 
-    session = await get_session(session_id, current_user.get("org_id") or DEV_ORG_ID)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await get_accessible_session(session_id, current_user)
 
     question = body.question.strip()
     if not question:
@@ -1051,9 +993,7 @@ async def get_chat_history(
     pool=Depends(get_db_pool),
 ):
     """Get persisted chat history for a session."""
-    session = await get_session(session_id, current_user.get("org_id") or DEV_ORG_ID)
-    if not session:
-        raise HTTPException(404, "Session not found")
+    await get_accessible_session(session_id, current_user)
 
     rows = await pool.fetch(
         """

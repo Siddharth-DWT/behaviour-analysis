@@ -15,6 +15,7 @@ Lookup strategy — SHA-256 in a UNIQUE indexed column (O(1) probe), NOT bcrypt 
 The dict returned by resolve_api_key() is shape-identical to core.auth.get_current_user()
 so every existing Depends(get_current_user) / require_role() route works unchanged.
 """
+import asyncio
 import hashlib
 import os
 import secrets
@@ -115,8 +116,10 @@ async def resolve_api_key(raw_key: str) -> Optional[dict]:
         return None
     if key["expires_at"] and key["expires_at"] < datetime.now(timezone.utc):
         return None
-    if VERIFY_BCRYPT and not bcrypt.checkpw(
-        raw_key.encode("utf-8"), key["key_hash"].encode("utf-8")
+    # bcrypt is deliberately slow (~100ms+); run it off the event loop so a
+    # burst of API calls doesn't stall every other request.
+    if VERIFY_BCRYPT and not await asyncio.to_thread(
+        bcrypt.checkpw, raw_key.encode("utf-8"), key["key_hash"].encode("utf-8"),
     ):
         return None
 

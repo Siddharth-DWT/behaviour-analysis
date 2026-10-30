@@ -903,11 +903,14 @@ class AnalysisPipeline:
             except Exception:
                 pass
 
-            # 1) Per-request callback_url — global signing secret.
+            # 1) Per-request callback_url — the owner's derived callback secret
+            #    (None → deliver_webhook records "signing secret not configured").
             if callback_url:
+                from services.webhook_service import callback_secret_for_user
                 await deliver_webhook(
                     session_id=session_id, event=event, payload=payload,
                     callback_url=callback_url, key_id=key_id, pool=pool,
+                    secret=callback_secret_for_user(owner_user_id) if owner_user_id else None,
                 )
                 return
 

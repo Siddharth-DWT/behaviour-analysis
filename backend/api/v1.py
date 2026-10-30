@@ -21,7 +21,9 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from core.auth import get_current_user, require_role
+from core.auth import (
+    get_accessible_session, get_current_user, require_interactive_user, require_role,
+)
 from core.api_keys import (
     create_api_key, list_api_keys, revoke_api_key, record_usage,
 )
@@ -29,10 +31,10 @@ from core.webhook_endpoints import (
     create_webhook_endpoint, list_webhook_endpoints, update_webhook_endpoint,
     delete_webhook_endpoint, rotate_secret,
 )
-from core.database import DEV_ORG_ID, get_report, get_session, get_signals
+from core.database import get_report, get_signals
 from api._session_launch import create_session_and_dispatch
 from api.sessions import _VIDEO_MIME_TYPES
-from services.webhook_service import validate_callback_url
+from services.webhook_service import callback_secret_for_user, validate_callback_url
 from dependencies import get_db_pool, get_pipeline
 
 logger = logging.getLogger("nexus.backend.v1")
@@ -52,7 +54,7 @@ class CreateKeyIn(BaseModel):
 @router.post("/api-keys")
 async def create_key(
     body: CreateKeyIn,
-    current_user: dict = Depends(require_role("member")),
+    current_user: dict = Depends(require_interactive_user()),
 ):
     """Create an API key. The plaintext key is returned EXACTLY ONCE."""
     expires_at = (
@@ -80,7 +82,7 @@ async def create_key(
 
 
 @router.get("/api-keys")
-async def list_keys(current_user: dict = Depends(require_role("member"))):
+async def list_keys(current_user: dict = Depends(require_interactive_user())):
     """List the caller's API keys (masked — no plaintext, no hashes)."""
     return {"api_keys": await list_api_keys(current_user["id"])}
 
@@ -88,7 +90,7 @@ async def list_keys(current_user: dict = Depends(require_role("member"))):
 @router.delete("/api-keys/{key_id}")
 async def delete_key(
     key_id: str,
-    current_user: dict = Depends(require_role("member")),
+    current_user: dict = Depends(require_interactive_user()),
 ):
     """Revoke an API key. Ownership-checked to the caller."""
     ok = await revoke_api_key(key_id, current_user["id"])
@@ -128,7 +130,7 @@ async def analyze(
     3-day sweep.
     """
     if callback_url:
-        validate_callback_url(callback_url)  # SSRF guard at submit time
+        await validate_callback_url(callback_url)  # SSRF guard at submit time
 
     try:
         config_dict = json.loads(config) if config and config.strip() else {}
@@ -159,16 +161,8 @@ async def analyze(
 # ── Ownership-checked reads ─────────────────────────────────────────────────
 
 async def _owned_session(session_id: str, current_user: dict) -> dict:
-    """Fetch a session and assert it belongs to the caller. 404 on any mismatch."""
-    try:
-        import uuid as _uuid
-        _uuid.UUID(session_id)
-    except ValueError:
-        raise HTTPException(404, "Session not found")
-    session = await get_session(session_id, org_id=current_user.get("org_id") or DEV_ORG_ID)
-    if not session or str(session.get("user_id")) != str(current_user["id"]):
-        raise HTTPException(404, "Session not found")
-    return session
+    """Same access rule as the dashboard routes (owner or admin); 404 otherwise."""
+    return await get_accessible_session(session_id, current_user)
 
 
 @router.get("/sessions/{session_id}")
@@ -275,7 +269,7 @@ async def create_webhook(
     current_user: dict = Depends(require_role("member")),
 ):
     """Register a webhook endpoint. The signing secret is returned EXACTLY ONCE."""
-    validate_callback_url(body.url)  # SSRF guard
+    await validate_callback_url(body.url)  # SSRF guard
     row, secret = await create_webhook_endpoint(
         user_id=current_user["id"],
         org_id=current_user.get("org_id"),
@@ -283,6 +277,19 @@ async def create_webhook(
         description=body.description,
     )
     return {**row, "secret": secret}  # secret shown once
+
+
+@router.get("/webhooks/callback-secret")
+async def get_callback_secret(current_user: dict = Depends(require_interactive_user())):
+    """
+    The caller's signing secret for per-request callback_url webhooks (the
+    X-Nexus-Signature on those deliveries is HMAC-SHA256 of the body with it).
+    Interactive login only — an API key can't read it.
+    """
+    secret = callback_secret_for_user(current_user["id"])
+    if secret is None:
+        raise HTTPException(503, "Webhook signing is not configured on this server")
+    return {"secret": secret}
 
 
 @router.get("/webhooks")
@@ -299,7 +306,7 @@ async def patch_webhook(
 ):
     """Update url / active / description. Ownership-checked."""
     if body.url is not None:
-        validate_callback_url(body.url)  # SSRF guard on new url
+        await validate_callback_url(body.url)  # SSRF guard on new url
     row = await update_webhook_endpoint(
         endpoint_id, current_user["id"],
         url=body.url, active=body.active, description=body.description,

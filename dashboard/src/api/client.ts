@@ -587,6 +587,11 @@ export async function rotateWebhookSecret(id: string): Promise<{ id: string; sec
   return request(`/v1/webhooks/${id}/rotate-secret`, { method: "POST" });
 }
 
+/** Signing secret for one-off callback_url webhooks (per user; login only). */
+export async function getCallbackSecret(): Promise<{ secret: string }> {
+  return request("/v1/webhooks/callback-secret");
+}
+
 export async function listWebhookDeliveries(
   limit = 50
 ): Promise<{ deliveries: WebhookDelivery[]; count: number }> {

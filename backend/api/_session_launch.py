@@ -137,7 +137,11 @@ async def create_session_and_dispatch(
         session_id = str(session["id"])
         await update_session_status(session_id, "processing")
     except Exception as exc:
-        logger.warning("[%s] DB create failed (continuing): %s", session_id, exc)
+        # Without a session row the pipeline's writes all fail (FK) and the
+        # caller would poll a session id that doesn't exist — fail the request.
+        logger.error("[%s] DB create failed: %s", session_id, exc)
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(500, "Could not create the analysis session")
 
     _video_path = resolved_path if suffix in VIDEO_SUFFIXES else None
     background_tasks.add_task(

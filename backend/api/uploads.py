@@ -36,6 +36,12 @@ CHUNK_UPLOAD_DIR = Path(os.getenv("CHUNK_UPLOAD_DIR", "data/chunks"))
 CHUNK_SIZE_BYTES = 10 * 1024 * 1024          # 10 MB per chunk
 MAX_UPLOAD_SIZE  = 2 * 1024 * 1024 * 1024    # 2 GB
 UPLOAD_EXPIRY_HOURS = 24
+# Client-chosen chunk sizes are clamped: chunk_size=1 on a 2 GB file meant two
+# billion chunk requests and an unbounded received_chunks set; huge chunks are
+# read fully into memory per request.
+MIN_CHUNK_SIZE   = 1 * 1024 * 1024           # 1 MB (smaller only for files below it)
+MAX_CHUNK_SIZE   = 50 * 1024 * 1024          # 50 MB
+MAX_TOTAL_CHUNKS = 4096
 
 # Process-local session state — upload_id → metadata dict
 _upload_sessions: dict[str, dict] = {}
@@ -48,6 +54,16 @@ class ChunkedUploadInitRequest(BaseModel):
     meeting_type: str  = "sales_call"
     title:        str  = ""
     config:       str  = "{}"
+
+
+def _purge_expired_uploads(now: Optional[float] = None) -> None:
+    """Drop abandoned upload sessions (and their chunk dirs) older than UPLOAD_EXPIRY_HOURS."""
+    import shutil
+
+    cutoff = (now or time.time()) - UPLOAD_EXPIRY_HOURS * 3600
+    for uid in [u for u, s in _upload_sessions.items() if s["created_at"] < cutoff]:
+        _upload_sessions.pop(uid, None)
+        shutil.rmtree(CHUNK_UPLOAD_DIR / uid, ignore_errors=True)
 
 
 # ── POST /uploads/init ─────────────────────────────────────────────────────────
@@ -67,9 +83,13 @@ async def init_chunked_upload(
     if body.file_size > MAX_UPLOAD_SIZE:
         raise HTTPException(413, f"File too large. Maximum {MAX_UPLOAD_SIZE // (1024**3)} GB.")
 
+    _purge_expired_uploads()
+
     upload_id    = str(_uuid_module.uuid4())
-    chunk_size   = max(1, body.chunk_size)
+    chunk_size   = min(max(body.chunk_size, min(MIN_CHUNK_SIZE, body.file_size)), MAX_CHUNK_SIZE)
     total_chunks = math.ceil(body.file_size / chunk_size)
+    if total_chunks > MAX_TOTAL_CHUNKS:
+        raise HTTPException(400, f"Too many chunks ({total_chunks} > {MAX_TOTAL_CHUNKS}); use a larger chunk_size")
 
     (CHUNK_UPLOAD_DIR / upload_id).mkdir(parents=True, exist_ok=True)
 
@@ -111,14 +131,21 @@ async def upload_chunk(
     if chunk_number < 0 or chunk_number >= session["total_chunks"]:
         raise HTTPException(400, f"Invalid chunk_number {chunk_number} (total={session['total_chunks']})")
 
-    data = await chunk.read()
+    # Read at most one byte past the declared size: bounded memory, and an
+    # oversized chunk is detected without buffering all of it.
+    data = await chunk.read(session["chunk_size"] + 1)
 
-    if chunk_number < session["total_chunks"] - 1:
-        if len(data) != session["chunk_size"]:
-            raise HTTPException(
-                400,
-                f"Chunk {chunk_number} size mismatch: got {len(data)}, expected {session['chunk_size']}",
-            )
+    last = session["total_chunks"] - 1
+    expected = (
+        session["chunk_size"] if chunk_number < last
+        else session["file_size"] - last * session["chunk_size"]
+    )
+    if len(data) != expected:
+        raise HTTPException(
+            400,
+            f"Chunk {chunk_number} size mismatch: got {len(data)}"
+            f"{'+' if len(data) > session['chunk_size'] else ''}, expected {expected}",
+        )
 
     chunk_path = CHUNK_UPLOAD_DIR / upload_id / f"chunk_{chunk_number:06d}"
     # Run blocking disk write in a thread so the event loop stays free for
@@ -186,6 +213,12 @@ async def complete_chunked_upload(
     except Exception as exc:
         final_path.unlink(missing_ok=True)
         raise HTTPException(500, f"File assembly failed: {exc}")
+    else:
+        if assembled_size != session["file_size"]:
+            final_path.unlink(missing_ok=True)
+            raise HTTPException(
+                400, f"Assembled size {assembled_size} != declared file_size {session['file_size']}",
+            )
     finally:
         shutil.rmtree(chunk_dir, ignore_errors=True)
         _upload_sessions.pop(upload_id, None)
@@ -224,7 +257,10 @@ async def complete_chunked_upload(
         session_id = str(db_session["id"])
         await update_session_status(session_id, "processing")
     except Exception as exc:
-        logger.warning("[%s] DB create failed (continuing): %s", session_id, exc)
+        # Without a session row the pipeline's writes all fail (FK) — fail the request.
+        logger.error("[%s] DB create failed: %s", session_id, exc)
+        final_path.unlink(missing_ok=True)
+        raise HTTPException(500, "Could not create the analysis session")
 
     _video_path = str(final_path.resolve()) if suffix in {".mp4", ".webm"} else None
     background_tasks.add_task(

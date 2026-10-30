@@ -146,7 +146,14 @@ async def get_current_user(request: Request) -> dict:
         )
         return api_user
 
-    # ── JWT branch (unchanged) ──
+    return await user_from_access_token(token)
+
+
+async def user_from_access_token(token: str) -> dict:
+    """
+    Resolve an access JWT to the active user's dict (same shape as
+    get_current_user). Used directly by media routes that take ?token=.
+    """
     payload = verify_access_token(token)
 
     from core.database import get_pool  # updated import for monolith
@@ -196,6 +203,52 @@ def require_role(required_role: str):
         return user
 
     return _dependency
+
+
+def require_interactive_user(required_role: str = "member"):
+    """
+    Like require_role, but rejects API-key callers. For routes a key must not
+    reach (managing keys, reading the callback signing secret): a leaked key
+    must not be able to mint more keys or learn the secret.
+    """
+    role_check = require_role(required_role)
+
+    async def _dependency(request: Request) -> dict:
+        user = await role_check(request)
+        if user.get("_api_key_id"):
+            raise HTTPException(403, "This endpoint requires an interactive login, not an API key")
+        return user
+
+    return _dependency
+
+
+# ── Session access (owner + admins) ──
+
+
+def can_access_session(session: dict, user: dict) -> bool:
+    """Owners see their own sessions; admins see every session in their org."""
+    if user.get("role") == "admin":
+        return True
+    owner = session.get("user_id")
+    return owner is not None and str(owner) == str(user.get("id"))
+
+
+async def get_accessible_session(session_id: str, user: dict) -> dict:
+    """
+    Fetch a session the caller may access, or raise 404.
+    404 (not 403) for both "missing" and "not yours" so ids can't be probed.
+    """
+    try:
+        _uuid.UUID(session_id)
+    except (ValueError, TypeError):
+        raise HTTPException(404, "Session not found")
+
+    from core.database import get_session, DEV_ORG_ID
+
+    session = await get_session(session_id, user.get("org_id") or DEV_ORG_ID)
+    if not session or not can_access_session(session, user):
+        raise HTTPException(404, "Session not found")
+    return session
 
 
 # ── DB helpers for auth tokens ──

@@ -301,7 +301,9 @@ matching today's default behavior exactly.
 
 ### Verify the signature (do this on every webhook!)
 `X-Nexus-Signature` is `sha256=` + HMAC-SHA256 of the **raw request body** using your endpoint's
-secret (for one-off `callback_url`, the server's global secret is used).
+secret. For a one-off `callback_url` it is **your personal callback secret** (`whcb_…`) — fetch it
+from Settings → Webhooks or `GET /v1/webhooks/callback-secret` (dashboard login only, not an API token).
+If the server has no `WEBHOOK_SIGNING_SECRET` configured, one-off callbacks are not delivered.
 
 **Python**
 ```python
@@ -629,9 +631,9 @@ See §6 — headers `X-Nexus-Event`, `X-Nexus-Signature`, `X-Nexus-Delivery`, an
 
 | Method | Path | Auth | Purpose |
 |--------|------|------|---------|
-| `POST` | `/v1/api-keys` | JWT or token | Create a token (returns secret once) |
-| `GET` | `/v1/api-keys` | JWT or token | List your tokens (masked) |
-| `DELETE` | `/v1/api-keys/{id}` | JWT or token | Revoke a token |
+| `POST` | `/v1/api-keys` | JWT only | Create a token (returns secret once) — an API token can't mint tokens |
+| `GET` | `/v1/api-keys` | JWT only | List your tokens (masked) |
+| `DELETE` | `/v1/api-keys/{id}` | JWT only | Revoke a token |
 | `POST` | `/v1/analyze` | token | Submit a file for analysis |
 | `GET` | `/v1/sessions/{id}` | token | Session status + summary |
 | `GET` | `/v1/sessions/{id}/signals` | token | Signals (filterable) |
@@ -639,6 +641,7 @@ See §6 — headers `X-Nexus-Event`, `X-Nexus-Signature`, `X-Nexus-Delivery`, an
 | `GET` | `/v1/sessions/{id}/media` | token | Raw audio/video file (only if buffered/retained — see §6) |
 | `POST` | `/v1/webhooks` | JWT or token | Register a webhook endpoint |
 | `GET` | `/v1/webhooks` | JWT or token | List endpoints (masked) |
+| `GET` | `/v1/webhooks/callback-secret` | JWT only | Your signing secret for one-off `callback_url` webhooks |
 | `PATCH` | `/v1/webhooks/{id}` | JWT or token | Update url/active/description |
 | `DELETE` | `/v1/webhooks/{id}` | JWT or token | Delete an endpoint |
 | `POST` | `/v1/webhooks/{id}/rotate-secret` | JWT or token | New signing secret (once) |

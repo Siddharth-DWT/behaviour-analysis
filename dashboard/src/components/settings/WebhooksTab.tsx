@@ -2,7 +2,7 @@ import { useEffect, useState, FormEvent } from "react";
 import { Loader2, Webhook, Plus, AlertTriangle, RefreshCw, CheckCircle2, XCircle, Terminal } from "lucide-react";
 import {
   listWebhooks, createWebhook, updateWebhook, deleteWebhook, rotateWebhookSecret,
-  listWebhookDeliveries, WebhookEndpoint, WebhookDelivery,
+  listWebhookDeliveries, getCallbackSecret, WebhookEndpoint, WebhookDelivery,
 } from "../../api/client";
 import {
   Modal, CopyButton, ConfirmButton, CodeBlock, API_DOCS_BASE, inputCls, primaryBtnCls, cardCls,
@@ -58,6 +58,18 @@ export default function WebhooksTab() {
   const [createError, setCreateError] = useState<string | null>(null);
   // secret reveal (create or rotate)
   const [revealSecret, setRevealSecret] = useState<string | null>(null);
+  // one-off callback_url signing secret (fetched on demand)
+  const [callbackSecret, setCallbackSecret] = useState<string | null>(null);
+  const [callbackSecretError, setCallbackSecretError] = useState<string | null>(null);
+
+  const showCallbackSecret = async () => {
+    setCallbackSecretError(null);
+    try {
+      setCallbackSecret((await getCallbackSecret()).secret);
+    } catch (err) {
+      setCallbackSecretError((err as Error).message || "Could not load the callback secret");
+    }
+  };
 
   const load = async () => {
     setLoading(true);
@@ -259,6 +271,22 @@ export default function WebhooksTab() {
         <div className="space-y-1.5">
           <p className="text-[11px] font-medium text-nexus-text-secondary">One-off callback (no registration)</p>
           <CodeBlock code={DOC_ONEOFF} />
+          <p className="text-[10px] text-nexus-text-muted">
+            One-off callbacks are signed with your personal callback secret (not an endpoint secret).
+          </p>
+          {callbackSecret ? (
+            <div className="flex items-center gap-2">
+              <div className="min-w-0 flex-1 rounded border border-nexus-border bg-nexus-bg px-3 py-2">
+                <p className="break-all font-mono text-xs text-nexus-text-primary">{callbackSecret}</p>
+              </div>
+              <CopyButton value={callbackSecret} label="Copy secret" />
+            </div>
+          ) : (
+            <button type="button" onClick={showCallbackSecret} className="text-[11px] text-nexus-accent-blue hover:underline">
+              Show my callback signing secret
+            </button>
+          )}
+          {callbackSecretError && <p className="text-[10px] text-red-400">{callbackSecretError}</p>}
         </div>
       </div>
 
