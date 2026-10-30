@@ -30,6 +30,7 @@ import concurrent.futures
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import numpy as np
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -350,7 +351,7 @@ class VideoAnalysisResponse(BaseModel):
     speaker_summaries:     list[SpeakerVideoSummary]
     signals:               list[dict]
     processing_time:       float
-    participant_count:     int = 0        # max faces detected in any single frame
+    participant_count:     int = 0        # tracked face identities that were analysed
     backend:               str = "mediapipe"
     annotated_video_path:  Optional[str] = None
     face_embeddings:       dict = {}      # {Face_N: {embedding, thumbnail_b64, track_id}}
@@ -460,12 +461,14 @@ class VideoPipeline:
             self._extractor.apply_profile(_profile)
             self._extractor._diar_segments = diar_segments
             try:
-                windows, lip_activity_map = self._extractor.extract_all(
+                windows, lip_activity_map, artifacts = self._extractor.extract_all(
                     video_path, overlay_output_path=None, meeting_type=meeting_type
                 )
             finally:
                 self._extractor._diar_segments = []
-            active_tile_tags = getattr(self._extractor, "_active_tile_face_to_speaker", {})
+        # Everything session-specific comes from `artifacts` from here on — the
+        # extractor's attributes may already belong to the next session.
+        active_tile_tags = artifacts.active_tile_tags
 
         logger.info(f"[{session_id}] {len(windows)} windows extracted")
 
@@ -497,7 +500,12 @@ class VideoPipeline:
         _old_to_new_idx: dict[int, int] = {}
         _track_window_counts: dict[int, int] = {}
         if _use_position_index:
-            windows, _old_to_new_idx, _track_window_counts = VideoPipeline._reindex_by_position(windows, cell_size=0.20)
+            windows, _old_to_new_idx, _track_window_counts = VideoPipeline._reindex_by_position(
+                windows,
+                track_embeddings={
+                    tid: emb for tid, (emb, _) in artifacts.cached_embeddings.items()
+                },
+            )
             logger.info(
                 "[%s] Position re-indexing (meeting_type=%r, probe=%r): "
                 "%d track_id(s) → %d tile cluster(s)",
@@ -544,8 +552,8 @@ class VideoPipeline:
                         check=True,
                         capture_output=True,
                     )
-                    _face_crops = getattr(self._extractor, "_face_crops_sequence", {})
-                    _fps = getattr(self._extractor, "_last_video_fps", 5.0)
+                    _face_crops = artifacts.face_crops_sequence
+                    _fps = artifacts.asd_fps
                     if _face_crops:
                         asd_scores = _asd.score(_face_crops, _tmp_audio.name, fps=_fps)
                         logger.info(
@@ -582,7 +590,7 @@ class VideoPipeline:
         # For all other profiles (grid, active_speaker, unknown) static graphics
         # (avatars, shared slides, presentation thumbnails) can appear as faces.
         static_tracks: set[str] = set()
-        if getattr(self._extractor, "_profile_static_filter", True):
+        if _profile.static_face_filter_enabled:
             static_tracks = {
                 spk for spk, wins in windows_by_speaker.items()
                 if _is_static_face(wins)
@@ -605,6 +613,21 @@ class VideoPipeline:
         # VideoCalibrationModule has no mutable instance state; each call only reads
         # its own `windows` slice and returns new typed dataclasses. Safe for threads.
         baselines: dict[str, tuple[FacialBaseline, BodyBaseline, GazeBaseline]] = {}
+        if not windows_by_speaker:
+            # Every face was removed (static) or none was tracked — the pools below
+            # can't take max_workers=0. Return a valid response with no signals.
+            logger.warning("[%s] No analysable faces after mapping/static filter", session_id)
+            return VideoAnalysisResponse(
+                session_id=session_id,
+                duration_seconds=round(duration_sec, 2),
+                total_windows=len(windows),
+                speakers=[],
+                speaker_summaries=[],
+                signals=[],
+                processing_time=round(time.time() - start, 2),
+                participant_count=0,
+                annotated_video_path=None,
+            ), video_path
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(len(windows_by_speaker), 4),
         ) as bl_pool:
@@ -625,14 +648,15 @@ class VideoPipeline:
         # ── Step 4: Rule engines ──────────────────────────────────────────────────
         # Facial and Gaze are fully stateless and mutually independent — run in parallel.
         # Body depends on their outputs (extra_signals) — runs strictly after both finish.
+        _vq = artifacts.video_quality
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as rule_pool:
             facial_future = rule_pool.submit(
                 self._facial_rules.evaluate,
-                windows_by_speaker, baselines, session_id, meeting_type,
+                windows_by_speaker, baselines, session_id, meeting_type, _vq,
             )
             gaze_future = rule_pool.submit(
                 self._gaze_rules.evaluate,
-                windows_by_speaker, baselines, session_id, meeting_type,
+                windows_by_speaker, baselines, session_id, meeting_type, _vq,
             )
             facial_signals = facial_future.result()
             gaze_signals   = gaze_future.result()
@@ -655,11 +679,12 @@ class VideoPipeline:
         body_signals = self._body_rules.evaluate(
             windows_by_speaker, baselines, session_id, meeting_type,
             extra_signals=facial_signals + gaze_signals,
+            video_quality=_vq,
         )
 
         # ── Apply body confidence cap for meeting profiles where body pose is unreliable ──
         # Grid meetings: 80px face tiles make pose estimation noise; cap at 0.60.
-        _body_cap = getattr(self._extractor, "_profile_body_conf_cap", 1.0)
+        _body_cap = _profile.body_rules_confidence_cap
         if _body_cap < 1.0:
             for sig in body_signals:
                 if sig.get("agent") in ("body", "video"):
@@ -738,10 +763,9 @@ class VideoPipeline:
         _push_signals_to_redis(session_id, all_signals)
 
         summaries    = self._build_summaries(windows_by_speaker, baselines)
-        participant_count = max(
-            (w.face_count for w in windows if hasattr(w, "face_count")),
-            default=len(speakers),
-        )
+        # Tracked, analysed identities — raw MediaPipe face_count also counts
+        # untracked tiny faces, photos and the static faces removed above.
+        participant_count = len(speakers)
 
         # ── Step 5: ArcFace embeddings for cross-session identity ─────────────
         # Prefer cached embeddings from the identity merge in _extract_frames
@@ -749,13 +773,13 @@ class VideoPipeline:
         face_embeddings_data: dict = {}
         try:
             import base64
-            cached = getattr(self._extractor, "_cached_embeddings", None)
+            cached = artifacts.cached_embeddings
             if cached:
                 emb_results = cached
                 source = "cache"
-            elif hasattr(self._extractor, "_best_face_crops") and self._extractor._best_face_crops:
+            elif artifacts.best_face_crops:
                 embedder = FaceEmbeddingExtractor.get_instance()
-                emb_results = embedder.extract_from_crops(self._extractor._best_face_crops) if embedder.available else {}
+                emb_results = embedder.extract_from_crops(artifacts.best_face_crops) if embedder.available else {}
                 source = "fresh"
             else:
                 emb_results = {}
@@ -807,17 +831,28 @@ class VideoPipeline:
             face_to_speaker={str(k): v for k, v in face_to_speaker.items()},
         ), video_path
 
-    @staticmethod
+    # Two track medians closer than this are the same grid tile. Tile centres in
+    # a 5-column gallery are 0.20 apart, so 0.10 is half a tile.
+    GRID_CLUSTER_MAX_DIST: float = 0.10
+    # When both tracks have ArcFace embeddings, a tile match also needs this
+    # cosine similarity — different people use the same tile at different times.
+    GRID_CLUSTER_MIN_COS: float = 0.40
+
+    @classmethod
     def _reindex_by_position(
+        cls,
         windows: list,
-        cell_size: float = 0.20,
+        track_embeddings: "dict[int, list[float]] | None" = None,
     ) -> tuple[list, dict, dict]:
         """
         Collapse fragmented CentroidTracker IDs at the same grid tile into one Face_N.
 
-        Computes median (cx, cy) per track_id, quantizes to a (col, row) cell using
-        round() — avoids boundary jitter that int() causes at tile edges.
-        Multiple track_ids at the same cell → same Face_N index.
+        Greedy distance clustering of per-track median (cx, cy): tracks are visited
+        most-windowed first and join the nearest cluster whose anchor is within
+        GRID_CLUSTER_MAX_DIST (and, when both have embeddings, cosine ≥
+        GRID_CLUSTER_MIN_COS against the anchor); otherwise they start a new cluster.
+        Fixed-cell rounding put tile centres on rounding boundaries (cx 0.305 and
+        0.495 both rounded to cell 2), merging neighbouring tiles.
 
         Returns (updated_windows, old_track_id → new_face_index mapping,
                  old_track_id → window_count mapping).
@@ -831,19 +866,32 @@ class VideoPipeline:
                 pos_by_track[wf.face_index].append((wf.face_centre_x, wf.face_centre_y))
 
         track_window_counts: dict[int, int] = {tid: len(pts) for tid, pts in pos_by_track.items()}
+        embs = {
+            tid: np.asarray(e, dtype=np.float32) for tid, e in (track_embeddings or {}).items()
+        }
 
-        cell_to_idx: dict[tuple[int, int], int] = {}
+        # cluster index → (anchor median, anchor track_id)
+        clusters: list[tuple[tuple[float, float], int]] = []
         old_to_new: dict[int, int] = {}
-        next_idx = 0
-        for track_id in sorted(pos_by_track.keys()):
+        for track_id in sorted(pos_by_track, key=lambda t: (-track_window_counts[t], t)):
             pts = pos_by_track[track_id]
-            med_cx = sorted(p[0] for p in pts)[len(pts) // 2]
-            med_cy = sorted(p[1] for p in pts)[len(pts) // 2]
-            cell = (round(med_cx / cell_size), round(med_cy / cell_size))
-            if cell not in cell_to_idx:
-                cell_to_idx[cell] = next_idx
-                next_idx += 1
-            old_to_new[track_id] = cell_to_idx[cell]
+            med = (
+                sorted(p[0] for p in pts)[len(pts) // 2],
+                sorted(p[1] for p in pts)[len(pts) // 2],
+            )
+            best_idx, best_d = None, cls.GRID_CLUSTER_MAX_DIST
+            for idx, ((ax, ay), anchor_tid) in enumerate(clusters):
+                d = ((med[0] - ax) ** 2 + (med[1] - ay) ** 2) ** 0.5
+                if d > best_d:
+                    continue
+                if track_id in embs and anchor_tid in embs:
+                    if float(np.dot(embs[track_id], embs[anchor_tid])) < cls.GRID_CLUSTER_MIN_COS:
+                        continue   # same tile, different person
+                best_idx, best_d = idx, d
+            if best_idx is None:
+                clusters.append((med, track_id))
+                best_idx = len(clusters) - 1
+            old_to_new[track_id] = best_idx
 
         for wf in windows:
             if wf.face_index in old_to_new:
@@ -903,8 +951,9 @@ class VideoPipeline:
                 f"[{session_id}] Burning landmarks + {len(all_signals)} signal labels onto video "
                 f"→ {output_path}"
             )
-            with _extractor_lock:
-                self._extractor._diar_segments = diar_segments or []
+            # burn_landmarks_and_labels does not read diarization segments; it
+            # must not write extractor state either (another session may be
+            # inside extract_all, which reads _diar_segments).
             self._extractor.burn_landmarks_and_labels(
                 video_path, all_signals, output_path=output_path,
                 display_names=display_names or {},

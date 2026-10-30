@@ -39,6 +39,38 @@ logger = logging.getLogger("nexus.video.features")
 
 # ─── Processing constants ──────────────────────────────────────────────────
 TARGET_FPS: int = 5
+# ASD crop rate — independent of TARGET_FPS. LR-ASD was trained at ~25fps.
+# Lower via ASD_TARGET_FPS env var (e.g. 15) if CPU cost on the ASD path is too high.
+ASD_TARGET_FPS: int = int(os.getenv("ASD_TARGET_FPS", "25"))
+
+# Quality-adaptive face tracking. When "1", pixel-based thresholds replace the
+# fixed normalised gates so the gates scale with resolution and sharpness.
+# STANDARD tier reproduces today's constants at 1080p exactly.
+FACE_QUALITY_ADAPTIVE: bool = os.getenv("FACE_QUALITY_ADAPTIVE", "1") == "1"
+# Laplacian variance anchors for sharpness scoring on 96×96 grayscale ASD crops.
+FACE_SHARP_VAR_SHARP: float = float(os.getenv("FACE_SHARP_VAR_SHARP", "120"))
+FACE_SHARP_VAR_SOFT:  float = float(os.getenv("FACE_SHARP_VAR_SOFT",  "40"))
+
+# Per-tier pixel thresholds for the four quality-adaptive face gates.
+# STANDARD rows reproduce today's normalised constants at 1080p:
+#   min_track_px=153 → (153/1080)² ≈ 0.0201   (area > 0.02 tracker gate)
+#   arcface_px=76    → (76/1080)²  ≈ 0.00494  (IdentityVerifier min_face_area = 0.005)
+#   asd_px=34        → (34/1080)²  ≈ 0.000992 (ASD crop gate area >= 0.001)
+#   merge_guard_px=76→  76/1080    ≈ 0.0704   (tiny-face merge guard face_h < 0.07)
+_FACE_TIER_PIXELS: dict[str, dict[str, int]] = {
+    "PRISTINE": {"min_track_px": 90,  "arcface_px": 60,  "asd_px": 28, "merge_guard_px": 60},
+    "STANDARD": {"min_track_px": 153, "arcface_px": 76,  "asd_px": 34, "merge_guard_px": 76},
+    # DEGRADED (720p): min_track_px=110 → (110/720)² ≈ 0.0233, close to the old 0.02 gate.
+    # merge_guard_px=50 → 50/720 ≈ 0.069 ≈ old hardcoded 0.07 (90 → 0.125 was too strict).
+    "DEGRADED": {"min_track_px": 110, "arcface_px": 90,  "asd_px": 40, "merge_guard_px": 50},
+    # POOR (<720p): merge_guard_px=50 keeps merge_guard_h near 0.07-0.10 across 480-640p.
+    "POOR":     {"min_track_px": 175, "arcface_px": 110, "asd_px": 48, "merge_guard_px": 50},
+}
+
+# face_index for frames whose face is not tracked by CentroidTracker (below the
+# area gate) or that contain no face at all. Every per-face consumer skips it.
+UNTRACKED_FACE_INDEX: int = -1
+
 WINDOW_MS: int = 2000
 MIN_LIP_SYNC_LINK_SCORE: float = 0.20
 ACTIVE_TILE_MIN_AREA:   float = 0.08   # face_box_area above this → dominant/active-speaker tile
@@ -207,6 +239,7 @@ class WindowFeatures:
     # Raw sequences for velocity / zero-crossing analysis (BODY-HEAD-01)
     head_pitch_seq: list[float] = field(default_factory=list)
     head_yaw_seq:   list[float] = field(default_factory=list)
+    head_seq_ts_ms: list[int]   = field(default_factory=list)   # frame timestamps for the two seqs above
 
     # ── Eyes / blink ──────────────────────────────────────────────────────────
     ear_mean:       float = 0.0
@@ -293,6 +326,96 @@ class FrameSample:
 
 
 @dataclass
+class VideoQuality:
+    """
+    Per-video quality descriptor for quality-adaptive face tracking.
+
+    default() reproduces today's normalised gate constants at 1080p exactly.
+    from_frame() scales the gates with resolution + sharpness so genuinely crisp
+    4K/1440p faces (a small fraction of the frame) are tracked and embedded, and
+    soft 720p faces need more pixels before they are trusted.
+
+    Gate fields are normalised (fraction of frame) to match the comparisons in
+    _extract_frames. face_tier_value is a str so callers compare `== "PRISTINE"`
+    without importing interrogation_rules at module level.
+    """
+    frame_w: int
+    frame_h: int
+    fps: float
+    sharpness_norm: float             # 0.0=soft, 1.0=sharp; 0.5=neutral/unknown
+    face_tier_value: str              # "PRISTINE" | "STANDARD" | "DEGRADED" | "POOR"
+    min_track_area: float             # CentroidTracker input gate (area fraction)
+    arcface_min_area: float           # ArcFace reliable-embedding gate (area fraction)
+    asd_min_area: float               # ASD crop buffer gate (area fraction)
+    merge_guard_h: float              # tiny-face ArcFace merge guard (height fraction)
+    quality_mult_ceiling_area: float  # upper ramp anchor for _face_quality_mult:
+                                      # PRISTINE → (STANDARD min_track_px / h)²,
+                                      # others → min_track_area (empty range → 1.0)
+
+    @classmethod
+    def default(cls) -> "VideoQuality":
+        """1080p / neutral — today's gate constants exactly."""
+        px = _FACE_TIER_PIXELS["STANDARD"]
+        h = 1080
+        mt = (px["min_track_px"] / h) ** 2                 # ≈ 0.02007
+        return cls(
+            frame_w=1920, frame_h=h, fps=30.0,
+            sharpness_norm=0.5, face_tier_value="STANDARD",
+            min_track_area=mt,
+            arcface_min_area=(px["arcface_px"] / h) ** 2,  # ≈ 0.00494
+            asd_min_area=(px["asd_px"] / h) ** 2,          # ≈ 0.000992
+            merge_guard_h=px["merge_guard_px"] / h,         # ≈ 0.07037
+            quality_mult_ceiling_area=mt,
+        )
+
+    @classmethod
+    def from_frame(
+        cls,
+        frame_w: int,
+        frame_h: int,
+        fps: float,
+        sharpness_norm: float = 0.5,
+    ) -> "VideoQuality":
+        """Build descriptor from resolution + sharpness, then derive pixel thresholds."""
+        from .interrogation_rules import tier_from_quality
+        _, face_tier = tier_from_quality(fps, frame_h, sharpness_norm)
+        tier_val = face_tier.value
+        px = _FACE_TIER_PIXELS[tier_val]
+        std_px = _FACE_TIER_PIXELS["STANDARD"]
+        h = max(frame_h, 1)
+        mt = (px["min_track_px"] / h) ** 2
+        # PRISTINE admits smaller faces (90px) than STANDARD (153px); faces in that
+        # band get a confidence ramp. Other tiers have no penalty range.
+        ceiling = (std_px["min_track_px"] / h) ** 2 if tier_val == "PRISTINE" else mt
+        return cls(
+            frame_w=frame_w, frame_h=frame_h, fps=fps,
+            sharpness_norm=sharpness_norm, face_tier_value=tier_val,
+            min_track_area=mt,
+            arcface_min_area=(px["arcface_px"] / h) ** 2,
+            asd_min_area=(px["asd_px"] / h) ** 2,
+            merge_guard_h=px["merge_guard_px"] / h,
+            quality_mult_ceiling_area=ceiling,
+        )
+
+
+@dataclass
+class ExtractionArtifacts:
+    """
+    Per-session side outputs of VideoFeatureExtractor.extract_all().
+
+    The extractor is a process-wide singleton guarded by a lock that only covers
+    extraction; anything a session needs afterwards travels in this object so a
+    concurrent session can't overwrite it between the lock release and the read.
+    """
+    face_crops_sequence: "dict[int, list[tuple[int, np.ndarray]]]" = field(default_factory=dict)
+    asd_fps: float = float(TARGET_FPS)                      # effective crop rate of the sequences
+    cached_embeddings: "dict[int, tuple[list[float], bytes]]" = field(default_factory=dict)
+    best_face_crops: "dict[int, np.ndarray]" = field(default_factory=dict)
+    active_tile_tags: dict[int, str] = field(default_factory=dict)
+    video_quality: Optional[VideoQuality] = None
+
+
+@dataclass
 class MeetingProfile:
     """
     Configuration bundle derived from pre-scan probe.
@@ -313,6 +436,7 @@ class MeetingProfile:
     tracker_max_disappeared: int = 90       # CentroidTracker expiry; 90 = 18s at 5fps (CLAUDE.md min)
     num_faces_override: Optional[int] = None
     min_detection_confidence: float = 0.15  # Bug 5: 0.30 for room/interrogation (large faces, fewer FPs)
+    face_quality_adaptive_enabled: bool = False  # forces quality-adaptive gates on even when the env knob is off
 
     @classmethod
     def grid(cls, face_count: int) -> "MeetingProfile":
@@ -694,30 +818,17 @@ class WindowAggregator:
 
         by_face: dict[int, list[FrameFeatures]] = defaultdict(list)
         for ff in frames:
+            # Untracked faces (below the tracker gate) and no-face frames carry the
+            # sentinel — grouping them would file them under a real person.
+            if ff.face_index == UNTRACKED_FACE_INDEX:
+                continue
             by_face[ff.face_index].append(ff)
 
         all_windows: list[WindowFeatures] = []
         for face_idx in sorted(by_face.keys()):
-            face_frames = by_face[face_idx]
-            windows = self._aggregate_single_face(face_frames)
+            windows = self._aggregate_single_face(by_face[face_idx])
             for wf in windows:
                 wf.face_index = face_idx
-                window_frames = [
-                    f for f in face_frames
-                    if wf.window_start_ms <= f.timestamp_ms < wf.window_end_ms
-                ]
-                cx = [f.face_centre_x for f in window_frames if f.face_centre_x > 0]
-                cy = [f.face_centre_y for f in window_frames if f.face_centre_y > 0]
-                if cx:
-                    wf.face_centre_x = sum(cx) / len(cx)
-                if cy:
-                    wf.face_centre_y = sum(cy) / len(cy)
-                areas = [f.face_box_area for f in window_frames if f.face_box_area > 0]
-                if areas:
-                    wf.face_box_area_mean = float(np.mean(areas))
-                if window_frames:
-                    detected = sum(1 for f in window_frames if f.face_detected)
-                    wf.face_detection_rate = detected / len(window_frames)
             all_windows.extend(windows)
 
         return all_windows
@@ -766,11 +877,17 @@ class WindowAggregator:
             return wf
 
         # ── Face presence ──────────────────────────────────────────────────────
+        # Detection rate is relative to the frames the sampler would have produced
+        # for this window, not to this face's own frames (which are all detections,
+        # so that ratio was ≈1.0 for every face and never gated anything).
         face_frames = [f for f in frames if f.face_detected]
-        wf.face_detection_rate = len(face_frames) / len(frames)
+        expected_frames = max(1.0, (window_end_ms - window_start_ms) * self._target_fps / 1000.0)
+        wf.face_detection_rate = min(1.0, len(face_frames) / expected_frames)
         if face_frames:
             wf.face_box_area_mean = float(np.mean([f.face_box_area for f in face_frames]))
             wf.face_count = max(f.face_count for f in face_frames)
+            wf.face_centre_x = float(np.mean([f.face_centre_x for f in face_frames]))
+            wf.face_centre_y = float(np.mean([f.face_centre_y for f in face_frames]))
             # Clamp window to actual detection span so signals and the face
             # highlight box disappear when the face leaves the frame, not at
             # the fixed bucket boundary. Faces detected for only part of a
@@ -804,6 +921,7 @@ class WindowAggregator:
 
             wf.head_pitch_seq = pitches.tolist()
             wf.head_yaw_seq   = yaws.tolist()
+            wf.head_seq_ts_ms = [f.timestamp_ms for f in face_frames]
 
         # ── Blink detection (state machine per window) ─────────────────────────
         if face_frames:
@@ -1553,32 +1671,7 @@ class TiledFrameProcessor:
             if face_crop.size < 64:
                 continue
 
-            try:
-                fc_h, fc_w = face_crop.shape[:2]
-                fc_mp  = mp.Image(
-                    image_format=mp.ImageFormat.SRGB,
-                    data=np.ascontiguousarray(face_crop),
-                )
-                fc_res = self._face_lm.detect(fc_mp)
-                if fc_res.face_landmarks:
-                    remapped_face = [
-                        _Pt(
-                            x=(fc_x1 + lm.x * fc_w) / fw,
-                            y=(fc_y1 + lm.y * fc_h) / fh,
-                            z=lm.z,
-                        )
-                        for lm in fc_res.face_landmarks[0]
-                    ]
-                    all_face_lm.append(remapped_face)
-                    all_face_bs.append(
-                        fc_res.face_blendshapes[0] if fc_res.face_blendshapes else None
-                    )
-                    all_face_mat.append(
-                        fc_res.facial_transformation_matrixes[0]
-                        if fc_res.facial_transformation_matrixes else None
-                    )
-            except Exception as exc:
-                logger.debug(f"[tiled] face crop error: {exc}")
+            # Face landmarks for this crop are computed by the worker pool below.
 
             # ── Body crop (face bbox extended downward, clamped to tile) ──────
             # Skip pose for tiny tiles: body crop < ~200 px tall produces noisy
@@ -1926,7 +2019,7 @@ class OverlayRenderer:
                 continue
             fi = getattr(face_ff, "face_index", 0)
             face_lms = getattr(face_result, "face_landmarks", None) if face_result else None
-            if face_lms and fi < len(face_lms):
+            if face_lms and 0 <= fi < len(face_lms):
                 self._draw_behavioral_state_panel(
                     out, face_ff, face_lms[fi], h, w, display_names=display_names
                 )
@@ -2956,6 +3049,7 @@ class FaceEmbeddingExtractor:
     def extract_from_crops(
         self,
         face_crops: dict[int, np.ndarray],
+        targets: "dict[int, tuple[float, float]] | None" = None,
     ) -> dict[int, tuple[list[float], bytes]]:
         """
         Extract ArcFace embedding + JPEG thumbnail from pre-cropped face images.
@@ -2963,6 +3057,13 @@ class FaceEmbeddingExtractor:
         Args:
             face_crops: {track_id: BGR face crop ndarray}
                         Each crop should be the best-quality frame for this face.
+            targets:    {track_id: (x_px, y_px)} — the tracked face's centre in crop
+                        pixels. Defaults to the crop centre (where the face is placed
+                        by construction unless the crop was clamped at a frame edge).
+
+        A crop can hold neighbouring faces (the crop floor is wider than a small
+        face), so the embedded face is the detection nearest the target, not the
+        largest — the largest is often the neighbour.
 
         Returns:
             {track_id: (embedding_list_512, thumbnail_jpeg_bytes)}
@@ -2978,28 +3079,34 @@ class FaceEmbeddingExtractor:
             if crop_bgr is None or crop_bgr.size < 100:
                 continue
             try:
-                faces = self._app.get(crop_bgr)
+                h, w = crop_bgr.shape[:2]
+                tx, ty = (targets or {}).get(track_id, (w / 2.0, h / 2.0))
+                src = crop_bgr
+                faces = self._app.get(src)
                 if not faces:
                     # Retry with padding — InsightFace needs context around the face
-                    h, w = crop_bgr.shape[:2]
-                    padded = cv2.copyMakeBorder(
+                    src = cv2.copyMakeBorder(
                         crop_bgr, h // 4, h // 4, w // 4, w // 4,
                         cv2.BORDER_CONSTANT, value=(128, 128, 128),
                     )
-                    faces = self._app.get(padded)
+                    faces = self._app.get(src)
+                    tx, ty = tx + w // 4, ty + h // 4
                 if not faces:
                     logger.debug(f"InsightFace: no face in crop for track_{track_id}")
                     continue
-                # Largest detected face = primary subject of this crop
-                best_face = max(
+                best_face = min(
                     faces,
-                    key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]),
+                    key=lambda f: (
+                        ((f.bbox[0] + f.bbox[2]) / 2.0 - tx) ** 2
+                        + ((f.bbox[1] + f.bbox[3]) / 2.0 - ty) ** 2
+                    ),
                 )
                 # L2-normalize so np.dot() == cosine similarity in [-1, 1]
                 emb_raw = best_face.embedding
                 norm = float(np.linalg.norm(emb_raw))
                 embedding = (emb_raw / norm) if norm > 0 else emb_raw
-                thumbnail = self._make_thumbnail(crop_bgr, best_face.bbox, size=96)
+                # bbox is in `src` coordinates (padded on the retry path)
+                thumbnail = self._make_thumbnail(src, best_face.bbox, size=96)
                 results[track_id] = (embedding.tolist(), thumbnail)
             except Exception as exc:
                 logger.debug(f"InsightFace embedding failed for track_{track_id}: {exc}")
@@ -3127,6 +3234,36 @@ class LightASDClassifier:
     def available(self) -> bool:
         return self._available and self._librosa_ok
 
+    # Crops are buffered JPEG-encoded: at ASD rate (≈25-30 fps) a raw 112×112
+    # buffer is ~12.5 KB/crop — several GB for a long multi-face video.
+    _CROP_JPEG_QUALITY: int = 90
+    # A gap longer than this between consecutive crops of one track starts a new
+    # contiguous run (face left view / was occluded) with its own audio alignment.
+    RUN_GAP_MS: int = 400
+    MIN_RUN_CROPS: int = 3
+
+    @classmethod
+    def crop_face(
+        cls, bgr: np.ndarray, x: int, y: int, w: int, h: int,
+    ) -> "tuple[np.ndarray, np.ndarray] | None":
+        """
+        Cut one face box from a BGR frame.
+        Returns (grayscale region at native resolution, JPEG-encoded CROP_SIZE crop),
+        or None when the box is empty.
+        """
+        import cv2 as _cv2
+        raw = bgr[y : y + h, x : x + w]
+        if raw.size == 0:
+            return None
+        gray = _cv2.cvtColor(raw, _cv2.COLOR_BGR2GRAY)
+        crop = _cv2.resize(
+            gray, (cls.CROP_SIZE, cls.CROP_SIZE), interpolation=_cv2.INTER_AREA,
+        )
+        ok, enc = _cv2.imencode(".jpg", crop, [_cv2.IMWRITE_JPEG_QUALITY, cls._CROP_JPEG_QUALITY])
+        if not ok:
+            return None
+        return gray, enc
+
     def score(
         self,
         face_crops_sequence: "dict[int, list[tuple[int, np.ndarray]]]",
@@ -3137,10 +3274,10 @@ class LightASDClassifier:
         Score all face tracks; return Viterbi-smoothed per-frame speaking labels.
 
         Args:
-            face_crops_sequence: {track_id: [(ts_ms, gray_96x96), ...]} sorted by ts_ms.
-                                 Built by _extract_frames and stored on the extractor.
+            face_crops_sequence: {track_id: [(ts_ms, crop), ...]} sorted by ts_ms; crop is
+                                 a JPEG-encoded buffer from crop_face() or a grayscale array.
             audio_path:          16kHz mono WAV extracted from the source video.
-            fps:                 video sampling rate used during _extract_frames.
+            fps:                 effective crop rate of the sequences (ASD rate).
 
         Returns:
             {track_id: [(ts_ms, 0.0_or_1.0), ...]} — Viterbi binary labels.
@@ -3193,6 +3330,19 @@ class LightASDClassifier:
         )
         return mfcc.astype(np.float32)  # [13, T_audio]
 
+    @classmethod
+    def _split_runs(
+        cls, crops: "list[tuple[int, np.ndarray]]",
+    ) -> "list[list[tuple[int, np.ndarray]]]":
+        """Split a track's time-sorted crops into contiguous runs (gap > RUN_GAP_MS)."""
+        runs: "list[list[tuple[int, np.ndarray]]]" = []
+        for item in crops:
+            if runs and item[0] - runs[-1][-1][0] <= cls.RUN_GAP_MS:
+                runs[-1].append(item)
+            else:
+                runs.append([item])
+        return runs
+
     def _score_track(
         self,
         crops: "list[tuple[int, np.ndarray]]",
@@ -3200,19 +3350,25 @@ class LightASDClassifier:
         fps: float,
     ) -> "list[tuple[int, float]]":
         """
-        Chunk track into 1000-frame blocks, run inference, apply Viterbi,
-        return smoothed binary labels sorted by timestamp.
+        Score each contiguous run of the track separately: a face that leaves
+        view and returns must be scored against the audio of when it is visible,
+        and Viterbi must not smooth across the gap. Runs are chunked into
+        1000-frame blocks. Runs shorter than MIN_RUN_CROPS are left unlabelled.
+        Returns smoothed binary labels sorted by timestamp.
         """
         CHUNK = 1000
-        all_probs: list[float] = []
-        for start in range(0, len(crops), CHUNK):
-            all_probs.extend(
-                self._infer_chunk(crops[start : start + CHUNK], log_mel, fps)
-            )
-
-        raw = np.array(all_probs, dtype=np.float32)
-        smoothed = self._viterbi_smooth(raw)
-        return [(crops[i][0], float(smoothed[i])) for i in range(len(crops))]
+        labels: "list[tuple[int, float]]" = []
+        for run in self._split_runs(crops):
+            if len(run) < self.MIN_RUN_CROPS:
+                continue
+            run_probs: list[float] = []
+            for start in range(0, len(run), CHUNK):
+                run_probs.extend(
+                    self._infer_chunk(run[start : start + CHUNK], log_mel, fps)
+                )
+            smoothed = self._viterbi_smooth(np.array(run_probs, dtype=np.float32))
+            labels.extend((run[i][0], float(smoothed[i])) for i in range(len(run)))
+        return labels
 
     def _infer_chunk(
         self,
@@ -3232,6 +3388,8 @@ class LightASDClassifier:
         # ── Visual ────────────────────────────────────────────────────────
         frames_arr: list[np.ndarray] = []
         for _, crop in crops:
+            if crop.ndim == 1:   # JPEG-encoded buffer from crop_face()
+                crop = _cv2.imdecode(crop, _cv2.IMREAD_GRAYSCALE)
             gray = (
                 _cv2.cvtColor(crop, _cv2.COLOR_BGR2GRAY)
                 if crop.ndim == 3 else crop
@@ -3245,11 +3403,16 @@ class LightASDClassifier:
             frames_arr.append(gray.astype(np.float32))  # raw 0-255; model normalises internally
         vis_batch = np.stack(frames_arr, axis=0)[np.newaxis]  # [1, T, 112, 112]
 
-        # ── Audio — align first sub-frame to crops[0] timestamp ──────────
-        first_ts_ms = crops[0][0]
-        a_start = int(round(first_ts_ms / 1000.0 * fps * self.AUDIO_FRAMES_PER_VIDEO))
-        a_end = a_start + n_audio
-        a_slice = log_mel[:, max(0, a_start) : min(log_mel.shape[1], a_end)]
+        # ── Audio — AUDIO_FRAMES_PER_VIDEO columns at EACH crop's own timestamp ─
+        # A contiguous slice from crops[0] drifts whenever the crops are not
+        # evenly spaced (dropped detections), so index by timestamp instead.
+        cols_per_s = fps * self.AUDIO_FRAMES_PER_VIDEO
+        starts = np.rint(
+            np.array([ts for ts, _ in crops], dtype=np.float64) / 1000.0 * cols_per_s
+        ).astype(np.int64)
+        idx = (starts[:, None] + np.arange(self.AUDIO_FRAMES_PER_VIDEO)[None, :]).reshape(-1)
+        idx = np.clip(idx, 0, max(log_mel.shape[1] - 1, 0))
+        a_slice = log_mel[:, idx]                                  # [N_MELS, T*4]
         if a_slice.shape[1] < n_audio:
             a_slice = np.pad(a_slice, ((0, 0), (0, n_audio - a_slice.shape[1])), mode="edge")
         audio_batch = a_slice.T[np.newaxis]  # [1, T*4, N_MELS]
@@ -3402,6 +3565,8 @@ class VideoFeatureExtractor:
         self._target_fps = target_fps
         self._window_ms  = window_ms
         self._num_faces  = num_faces
+        self._init_num_faces = num_faces              # per-session budgets start from this
+        self._profile_num_faces_override: Optional[int] = None
         self._aggregator = WindowAggregator(window_ms, target_fps)
         self._mp_available: Optional[bool] = None    # lazy probe
         self._diar_segments: list[dict] = []         # set by caller before extract_all for interaction detection
@@ -3426,14 +3591,10 @@ class VideoFeatureExtractor:
         self._profile_body_conf_cap       = profile.body_rules_confidence_cap
         self._profile_tracker_max_disapp  = profile.tracker_max_disappeared
         self._profile_min_det_conf        = profile.min_detection_confidence
-
-        if profile.num_faces_override and profile.num_faces_override > self._num_faces:
-            old = self._num_faces
-            self._num_faces = profile.num_faces_override
-            logger.info(
-                "MeetingProfile: num_faces %d → %d (%s)",
-                old, self._num_faces, profile.meeting_type,
-            )
+        self._profile_face_quality_enabled = profile.face_quality_adaptive_enabled
+        # Resolved into the face budget by extract_all — mutating _num_faces here
+        # would carry one session's budget into the next.
+        self._profile_num_faces_override  = profile.num_faces_override
 
         logger.info(
             "MeetingProfile applied: type=%s tracker=%.3f verifier=%d "
@@ -3452,7 +3613,7 @@ class VideoFeatureExtractor:
         video_path: str,
         overlay_output_path: Optional[str] = None,
         meeting_type: str = "",
-    ) -> tuple[list[WindowFeatures], dict[int, list[tuple[int, float]]]]:
+    ) -> "tuple[list[WindowFeatures], dict[int, list[tuple[int, float]]], ExtractionArtifacts]":
         """
         Process video at target_fps and return aggregated windows + lip activity map.
 
@@ -3462,17 +3623,23 @@ class VideoFeatureExtractor:
             meeting_type:         Used to set the face/pose/hand detection budget.
 
         Returns:
-            (windows, lip_activity_map)
+            (windows, lip_activity_map, artifacts)
             windows:          List of WindowFeatures, one per 2-second window per face.
             lip_activity_map: {face_index: [(timestamp_ms, lip_score), ...]}
                               Empty dict if video cannot be read or MediaPipe unavailable.
+            artifacts:        This session's ExtractionArtifacts. The extractor is shared
+                              across sessions, so callers must read per-session results
+                              from here, never from extractor attributes after the lock.
         """
         if meeting_type:
             self._num_faces = self.faces_for_meeting(meeting_type)
             logger.info(f"Face budget for '{meeting_type}': {self._num_faces}")
+        else:
+            override = self._profile_num_faces_override
+            self._num_faces = max(self._init_num_faces, override or 0)
         if not self._check_mediapipe():
             logger.error("MediaPipe not available — returning empty features.")
-            return [], {}
+            return [], {}, ExtractionArtifacts()
 
         frames = self._extract_frames(video_path, overlay_output_path=overlay_output_path)
 
@@ -3480,7 +3647,21 @@ class VideoFeatureExtractor:
         lip_activity_map = self.build_lip_activity_map(frames)
 
         windows = self._aggregator.aggregate(frames)
-        return windows, lip_activity_map
+        artifacts = ExtractionArtifacts(
+            face_crops_sequence=self._face_crops_sequence,
+            asd_fps=self._last_video_fps,
+            cached_embeddings=self._cached_embeddings,
+            best_face_crops=self._best_face_crops,
+            active_tile_tags=self._active_tile_face_to_speaker,
+            video_quality=self._video_quality,
+        )
+        # Drop the extractor's references so a later session can't read them and
+        # the (large) crop buffers are freed with the artifacts.
+        self._face_crops_sequence = {}
+        self._cached_embeddings = {}
+        self._best_face_crops = {}
+        self._active_tile_face_to_speaker = {}
+        return windows, lip_activity_map, artifacts
 
     @staticmethod
     def build_lip_activity_map(
@@ -3504,6 +3685,8 @@ class VideoFeatureExtractor:
                 continue
 
             face_idx = getattr(ff, "face_index", 0)
+            if face_idx == UNTRACKED_FACE_INDEX:
+                continue
             bs = ff.blendshapes
 
             jaw_open         = bs.get("jawOpen", 0.0)
@@ -3593,10 +3776,9 @@ class VideoFeatureExtractor:
         writer = cv2.VideoWriter(tmp, fourcc, video_fps, (fw, fh))
 
         # Use full face budget during burn so every visible person gets landmarks.
-        saved_nf = self._num_faces
-        self._num_faces = self._DEFAULT_FACE_BUDGET
-        processor = self._build_tiled_processor(mp)
-        self._num_faces = saved_nf
+        # Passed explicitly: burn runs outside the extractor lock, so mutating
+        # self._num_faces here would change a concurrent extraction's budget.
+        processor = self._build_tiled_processor(mp, num_faces=self._DEFAULT_FACE_BUDGET)
         renderer = OverlayRenderer()
 
         last_face_result = None
@@ -3672,6 +3854,7 @@ class VideoFeatureExtractor:
 
         video_fps: float = cap.get(cv2.CAP_PROP_FPS) or 30.0
         skip: int = max(1, round(video_fps / self._target_fps))
+        asd_skip: int = max(1, round(video_fps / ASD_TARGET_FPS))
         _total_frames: int = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
         _video_duration_s: float = _total_frames / video_fps if _total_frames else 0.0
         if _total_frames:
@@ -3698,14 +3881,46 @@ class VideoFeatureExtractor:
 
         _tracker_threshold = getattr(self, "_profile_tracker_threshold", 0.10)
         _tracker_max_disapp = getattr(self, "_profile_tracker_max_disapp", 90)
+
+        # Frame dimensions — read before the tracker so VideoQuality can derive
+        # pixel-based gates; also used for IdentityVerifier centroid normalisation.
+        _frame_w: int = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        _frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+        # Quality-adaptive gates. Disabled → VideoQuality.default(), which
+        # reproduces the fixed 1080p constants exactly.
+        _adaptive_enabled: bool = (
+            FACE_QUALITY_ADAPTIVE
+            or getattr(self, "_profile_face_quality_enabled", False)
+        )
+        _vq: VideoQuality = (
+            VideoQuality.from_frame(_frame_w, _frame_h, video_fps)
+            if _adaptive_enabled
+            else VideoQuality.default()
+        )
+        _min_track_area: float = _vq.min_track_area
+        _asd_min_area: float = _vq.asd_min_area
+        # Sharpness is unknown until crops exist — finalise _vq from the first
+        # 20 ASD crops (Laplacian variance). The tracker gate is re-read live.
+        _sharpness_vars: list[float] = []
+        _vq_finalized: bool = not _adaptive_enabled
+
+        if _adaptive_enabled:
+            logger.info(
+                "VideoQuality (initial): tier=%s frame=%dx%d fps=%.1f "
+                "min_track_area=%.4f arcface_min_area=%.5f merge_guard_h=%.4f",
+                _vq.face_tier_value, _frame_w, _frame_h, video_fps,
+                _min_track_area, _vq.arcface_min_area, _vq.merge_guard_h,
+            )
+            if _vq.face_tier_value == "PRISTINE":
+                # Admitted small faces sit closer together — tighter match
+                # distance prevents ID swaps between them.
+                _tracker_threshold = _tracker_threshold * max(0.6, 90 / 153)
+
         centroid_tracker = CentroidTracker(
             max_disappeared=_tracker_max_disapp,
             match_threshold=_tracker_threshold,
         )
-
-        # Frame dimensions for IdentityVerifier centroid normalisation
-        _frame_w: int = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        _frame_h: int = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
         # Identity verifier — periodic ArcFace swap detection during frame loop.
         # Reuses the singleton FaceEmbeddingExtractor already loaded for post-loop
@@ -3716,7 +3931,7 @@ class VideoFeatureExtractor:
             embedder_app=_embedder._app if _embedder.available else None,
             check_interval=_verifier_interval,
             similarity_threshold=0.50,
-            min_face_area=0.005,
+            min_face_area=_vq.arcface_min_area,
         )
 
         # Cache last MediaPipe results — reused for overlay on non-sampled frames
@@ -3757,8 +3972,8 @@ class VideoFeatureExtractor:
         _track_last_ms:  dict[int, int] = {} # track_id → last frame timestamp_ms
         # Tracks stable layout value to detect any layout change (even within-family).
         # When the large tile changes occupant (solo→active_speaker, gallery→active_speaker),
-        # face count stays 1 because the small tile is filtered by area < 0.02 — so the
-        # face count check misses the swap. Any layout value change triggers a force check.
+        # face count stays 1 because the small tile is filtered by area < _min_track_area —
+        # so the face count check misses the swap. Any layout value change triggers a force check.
         _prev_stable_layout: str = ""
 
         # Border detector — platform-native active-speaker signal (Zoom/Meet/Teams).
@@ -3771,6 +3986,13 @@ class VideoFeatureExtractor:
         # is invariant through TrackletSplitter and ArcFace merge.  After the loop,
         # remapped to canonical face IDs and stored as self._face_crops_sequence.
         _crop_by_position: "dict[tuple[int, int, int], np.ndarray]" = {}
+        # Intermediate ASD crops (frames between detections, at ASD_TARGET_FPS) are
+        # cut with the last detection's boxes and keyed by that detection's
+        # position key, so the post-loop remap can attach them to the same track.
+        # Each entry: (anchor_key, x_px, y_px, w_px, h_px).
+        _last_asd_boxes: "list[tuple[tuple[int, int, int], int, int, int, int]]" = []
+        # anchor position key → [(ts_ms, crop), ...] of intermediate crops
+        _intermediate_crops: "dict[tuple[int, int, int], list[tuple[int, np.ndarray]]]" = defaultdict(list)
 
         try:
             while cap.isOpened():
@@ -3782,6 +4004,7 @@ class VideoFeatureExtractor:
 
                 if frame_idx % skip == 0:
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    _last_asd_boxes = []   # rebuilt below from this frame's detections
 
                     # ── Scene cut detection (Bug 3) ───────────────────────────
                     # Hard cuts (interrogation → news footage) change >80% of pixels.
@@ -3865,19 +4088,23 @@ class VideoFeatureExtractor:
                         # ── Apply temporal face tracking ──────────────────────
                         # Replace area-sorted face_index with stable track_id so
                         # WindowAggregator always groups the same physical person.
-                        centroids = [
-                            (ff.face_centre_x, ff.face_centre_y)
-                            for ff in frame_features_list
-                            if ff.face_detected and ff.face_box_area > 0.02
+                        # The centroid list and the assignment loop must use the
+                        # same gate: faces below it are not tracked and get the
+                        # sentinel, otherwise they keep their raw MediaPipe index
+                        # (0, 1, 2 …) which collides with tracker IDs.
+                        tracked_ffs = [
+                            ff for ff in frame_features_list
+                            if ff.face_detected and ff.face_box_area > _min_track_area
                         ]
+                        for ff in frame_features_list:
+                            if ff.face_detected and ff.face_box_area <= _min_track_area:
+                                ff.face_index = UNTRACKED_FACE_INDEX
+                        centroids = [(ff.face_centre_x, ff.face_centre_y) for ff in tracked_ffs]
 
                         if centroids:
                             track_ids = centroid_tracker.update(centroids)
-                            ci = 0
-                            for ff in frame_features_list:
-                                if ff.face_detected and ci < len(track_ids):
-                                    ff.face_index = track_ids[ci]
-                                    ci += 1
+                            for ff, tid in zip(tracked_ffs, track_ids):
+                                ff.face_index = tid
 
                             # If face count increased, a new person just appeared.
                             # Force an immediate identity check so their join is
@@ -3925,32 +4152,56 @@ class VideoFeatureExtractor:
                         # Grayscale 96×96; ~9KB per crop.
                         # Key = physical position (ts_ms, cx_int, cy_int) — stable
                         # through TrackletSplitter; remapped to canonical IDs after loop.
+                        # Untracked faces are skipped: their crops could never be
+                        # attributed to a track in the post-loop remap.
                         import cv2 as _cv2
                         for _ff, (_x, _y, _w, _h) in zip(detected_ffs, face_boxes_px):
-                            if _w > 0 and _h > 0 and _ff.face_box_area >= 0.001:
-                                _raw = bgr[_y : _y + _h, _x : _x + _w]
-                                if _raw.size > 0:
-                                    _gray = _cv2.cvtColor(_raw, _cv2.COLOR_BGR2GRAY)
-                                    _crop = _cv2.resize(
-                                        _gray,
-                                        (LightASDClassifier.CROP_SIZE,
-                                         LightASDClassifier.CROP_SIZE),
-                                        interpolation=_cv2.INTER_AREA,
-                                    )
-                                    _crop_by_position[(
+                            if _ff.face_index == UNTRACKED_FACE_INDEX:
+                                continue
+                            if _w > 0 and _h > 0 and _ff.face_box_area >= _asd_min_area:
+                                _cut = LightASDClassifier.crop_face(bgr, _x, _y, _w, _h)
+                                if _cut is not None:
+                                    _gray, _crop = _cut
+                                    _pos_key = (
                                         timestamp_ms,
                                         int(_ff.face_centre_x * 1000),
                                         int(_ff.face_centre_y * 1000),
-                                    )] = _crop
+                                    )
+                                    _crop_by_position[_pos_key] = _crop
+                                    _last_asd_boxes.append((_pos_key, _x, _y, _w, _h))
+                                    # Sharpness finalisation from the first 20 crops
+                                    # (no extra decode — _gray is already computed).
+                                    if not _vq_finalized and len(_sharpness_vars) < 20:
+                                        _sharpness_vars.append(
+                                            float(_cv2.Laplacian(_gray, _cv2.CV_64F).var())
+                                        )
+                                        if len(_sharpness_vars) == 20:
+                                            _raw_s = float(np.mean(_sharpness_vars))
+                                            _sn = min(1.0, max(0.0, (
+                                                _raw_s - FACE_SHARP_VAR_SOFT
+                                            ) / max(FACE_SHARP_VAR_SHARP - FACE_SHARP_VAR_SOFT, 1.0)))
+                                            _vq = VideoQuality.from_frame(
+                                                _frame_w, _frame_h, video_fps, _sn
+                                            )
+                                            _min_track_area = _vq.min_track_area
+                                            _asd_min_area = _vq.asd_min_area
+                                            _vq_finalized = True
+                                            logger.info(
+                                                "VideoQuality finalized: tier=%s sharpness_norm=%.2f (var=%.1f)",
+                                                _vq.face_tier_value, _sn, _raw_s,
+                                            )
 
                         border_box_idx = border_detector.detect_active_speaker(
                             bgr, face_boxes_px
                         ) if face_boxes_px else None
-                        # Map box list index → track_id (ff.face_index)
+                        # Map box list index → track_id (ff.face_index); an
+                        # untracked face can't be tagged to a person.
                         border_face_idx: "int | None" = (
                             detected_ffs[border_box_idx].face_index
                             if border_box_idx is not None else None
                         )
+                        if border_face_idx == UNTRACKED_FACE_INDEX:
+                            border_face_idx = None
 
                         # Tag large-tile faces to diarization speakers in-loop.
                         # Uses pre-split face_index; rebuilt post-split after loop.
@@ -3976,6 +4227,15 @@ class VideoFeatureExtractor:
                                 break
                     except Exception as exc:
                         logger.warning(f"Frame {frame_idx} processing error (skipping): {exc}")
+
+                # Densify ASD crops to ASD_TARGET_FPS between detections by reusing the
+                # last detection's boxes (no re-detection). Keyed by the anchor
+                # detection so the remap attaches them to that detection's track.
+                elif frame_idx % asd_skip == 0 and _last_asd_boxes:
+                    for _anchor, _x, _y, _w, _h in _last_asd_boxes:
+                        _cut = LightASDClassifier.crop_face(bgr, _x, _y, _w, _h)
+                        if _cut is not None:
+                            _intermediate_crops[_anchor].append((timestamp_ms, _cut[1]))
 
                 # Write overlay on every original-fps frame using cached results
                 if writer is not None and renderer is not None:
@@ -4009,6 +4269,7 @@ class VideoFeatureExtractor:
             f"Extracted {len(frames)} frames from {Path(video_path).name} "
             f"({frame_idx} total, every {skip}th frame at video_fps={video_fps:.1f})"
         )
+        self._video_quality: VideoQuality = _vq
 
         # ── Split contaminated tracks at ArcFace-verified swap points ────────
         # Must run BEFORE best-crop selection so crops are always from clean,
@@ -4027,12 +4288,17 @@ class VideoFeatureExtractor:
         # Quality = frontal (low yaw+pitch) × large bbox × well-lit (luminance).
         # Stored on self so run_analysis can access after extract_all() returns.
         self._best_face_crops: dict[int, np.ndarray] = {}
+        _best_face_targets: dict[int, tuple[float, float]] = {}
         best_quality: dict[int, float] = {}
         best_frame_info: dict[int, tuple[float, int, float, float, float]] = {}
         # track_id → (quality, frame_idx, cx, cy, face_box_area)
 
         for ff in frames:
-            if not ff.face_detected or ff.face_box_area < 0.001:
+            if (
+                not ff.face_detected
+                or ff.face_box_area < 0.001
+                or ff.face_index == UNTRACKED_FACE_INDEX
+            ):
                 continue
             tid = ff.face_index
             frontal = 1.0 / (1.0 + abs(ff.head_yaw) * 0.05 + abs(ff.head_pitch) * 0.05)
@@ -4065,14 +4331,20 @@ class VideoFeatureExtractor:
                     if not ret:
                         break
                     if read_idx == target_indices[target_pos]:
+                        # Crop floor scales with the quality tier: arcface_px × 3.3
+                        # reproduces exactly 250 px for STANDARD at 1080p.
+                        _crop_floor = max(int(_vq.arcface_min_area ** 0.5 * _fh * 3.3), 150)
                         for tid in frames_to_read[read_idx]:
                             _, _, cx, cy, area = best_frame_info[tid]
-                            face_size = max(int((area ** 0.5) * _fw * 1.15), 250)
+                            face_size = max(int((area ** 0.5) * _fw * 1.15), _crop_floor)
                             x1 = max(0, int(cx * _fw) - face_size // 2)
                             y1 = max(0, int(cy * _fh) - face_size // 2)
                             x2 = min(_fw, x1 + face_size)
                             y2 = min(_fh, y1 + face_size)
                             self._best_face_crops[tid] = bgr[y1:y2, x1:x2].copy()
+                            # Tracked face's centre inside the crop (off-centre
+                            # when the crop was clamped at a frame edge).
+                            _best_face_targets[tid] = (cx * _fw - x1, cy * _fh - y1)
                         target_pos += 1
                     read_idx += 1
                 _cap.release()
@@ -4098,12 +4370,12 @@ class VideoFeatureExtractor:
         # Frame counts per track — dominant tracks anchor the merge
         frame_counts: dict[int, int] = {}
         for ff in frames:
-            if ff.face_detected:
+            if ff.face_detected and ff.face_index != UNTRACKED_FACE_INDEX:
                 frame_counts[ff.face_index] = frame_counts.get(ff.face_index, 0) + 1
 
         # Track time ranges for cross-shot re-identification
         for ff in frames:
-            if ff.face_detected:
+            if ff.face_detected and ff.face_index != UNTRACKED_FACE_INDEX:
                 tid = ff.face_index
                 if tid not in _track_first_ms:
                     _track_first_ms[tid] = ff.timestamp_ms
@@ -4116,7 +4388,11 @@ class VideoFeatureExtractor:
         _track_cy: dict[int, list[float]] = {}
         _track_pose_quality: dict[int, list[float]] = {}
         for ff in frames:
-            if ff.face_detected and ff.face_box_area > 0.0:
+            if (
+                ff.face_detected
+                and ff.face_box_area > 0.0
+                and ff.face_index != UNTRACKED_FACE_INDEX
+            ):
                 tid = ff.face_index
                 _track_face_areas.setdefault(tid, []).append(ff.face_box_area)
                 _track_cx.setdefault(tid, []).append(ff.face_centre_x)
@@ -4155,7 +4431,9 @@ class VideoFeatureExtractor:
             try:
                 embedder = FaceEmbeddingExtractor.get_instance()
                 if embedder.available:
-                    emb_results = embedder.extract_from_crops(self._best_face_crops)
+                    emb_results = embedder.extract_from_crops(
+                        self._best_face_crops, targets=_best_face_targets,
+                    )
                     self._cached_embeddings = emb_results
 
                     if len(emb_results) > 1:
@@ -4184,6 +4462,7 @@ class VideoFeatureExtractor:
                             pose_quality=track_pose_quality,
                             track_first_ms=_track_first_ms,
                             track_last_ms=_track_last_ms,
+                            merge_guard_h=_vq.merge_guard_h,
                         )
                         if _cut_timestamps:
                             canonical = self._cross_shot_merge(
@@ -4246,16 +4525,29 @@ class VideoFeatureExtractor:
                             f"(merged {len(merges)} tracks)"
                         )
 
-                    # Tracks without an ArcFace embedding keep their own Face_N
-                    # identity and pass through the transient filter independently.
+                    # Position fallback for tracks without an ArcFace embedding:
+                    # merge into a canonical track at the same screen position that
+                    # was never on screen at the same time; otherwise keep it as an
+                    # independent Face_N identity for the transient filter.
                     tracks_without_emb = (
                         set(self._best_face_crops.keys())
                         - set(self._cached_embeddings.keys())
                     )
                     if tracks_without_emb:
+                        pos_canonical = self._merge_tracks_by_position(
+                            frames, tracks_without_emb, set(self._cached_embeddings.keys()),
+                        )
+                        if pos_canonical:
+                            for ff in frames:
+                                if ff.face_index in pos_canonical:
+                                    ff.face_index = pos_canonical[ff.face_index]
+                            for tid in pos_canonical:
+                                self._best_face_crops.pop(tid, None)
                         logger.info(
                             f"{len(tracks_without_emb)} tracks had no ArcFace embedding "
-                            f"— kept as independent Face_N identities"
+                            f"— {len(pos_canonical)} merged by position, "
+                            f"{len(tracks_without_emb) - len(pos_canonical)} kept as "
+                            f"independent Face_N identities"
                         )
 
             except Exception as exc:
@@ -4274,7 +4566,7 @@ class VideoFeatureExtractor:
         MIN_FRAMES_AFTER_MERGE = 10
         final_counts: dict[int, int] = {}
         for ff in frames:
-            if ff.face_detected:
+            if ff.face_detected and ff.face_index != UNTRACKED_FACE_INDEX:
                 final_counts[ff.face_index] = final_counts.get(ff.face_index, 0) + 1
 
         true_transients = {
@@ -4348,10 +4640,16 @@ class VideoFeatureExtractor:
         # ── Remap face crops to canonical (post-split + post-ArcFace) IDs ──────
         # _crop_by_position uses (ts_ms, cx_int, cy_int) — invariant through splits.
         # Iterating final `frames` gives us each ff's canonical face_index, allowing
-        # a clean O(F) rebuild without a second VideoCapture pass.
+        # a clean O(F) rebuild without a second VideoCapture pass. Intermediate
+        # ASD crops are keyed by their anchor detection, so they follow the
+        # anchor's final track.
         _face_crops_seq: "dict[int, list[tuple[int, np.ndarray]]]" = defaultdict(list)
         for ff in frames:
-            if not ff.face_detected or ff.face_box_area < 0.001:
+            if (
+                not ff.face_detected
+                or ff.face_box_area < 0.001
+                or ff.face_index == UNTRACKED_FACE_INDEX
+            ):
                 continue
             pos_key = (
                 ff.timestamp_ms,
@@ -4361,13 +4659,16 @@ class VideoFeatureExtractor:
             crop = _crop_by_position.get(pos_key)
             if crop is not None:
                 _face_crops_seq[ff.face_index].append((ff.timestamp_ms, crop))
+                _face_crops_seq[ff.face_index].extend(_intermediate_crops.get(pos_key, ()))
         for seq in _face_crops_seq.values():
             seq.sort(key=lambda x: x[0])
         self._face_crops_sequence: "dict[int, list[tuple[int, np.ndarray]]]" = dict(
             _face_crops_seq
         )
-        self._last_video_fps: float = float(self._target_fps)
+        # Effective crop rate: every asd_skip-th frame carries a crop.
+        self._last_video_fps: float = float(video_fps) / asd_skip
         del _crop_by_position   # free ~9KB × n_face_frames before returning
+        del _intermediate_crops
 
         return frames
 
@@ -4419,9 +4720,13 @@ class VideoFeatureExtractor:
 
         return face_lm, pose_lm, hand_lm
 
-    def _build_tiled_processor(self, mp) -> "TiledFrameProcessor":
-        """Create a TiledFrameProcessor for the current face budget."""
-        return TiledFrameProcessor.create(mp, self._model_mgr, self._num_faces)
+    def _build_tiled_processor(
+        self, mp, num_faces: Optional[int] = None,
+    ) -> "TiledFrameProcessor":
+        """Create a TiledFrameProcessor for num_faces (default: the current face budget)."""
+        return TiledFrameProcessor.create(
+            mp, self._model_mgr, num_faces if num_faces is not None else self._num_faces,
+        )
 
     def warmup(self) -> None:
         """
@@ -4599,7 +4904,12 @@ class VideoFeatureExtractor:
         h, w = rgb.shape[:2]
 
         if not face_result or not face_result.face_landmarks:
-            ff = FrameFeatures(timestamp_ms=timestamp_ms, frame_idx=frame_idx)
+            # No face → no person to attribute this frame to. The default index 0
+            # would file it under whichever track holds ID 0.
+            ff = FrameFeatures(
+                timestamp_ms=timestamp_ms, frame_idx=frame_idx,
+                face_index=UNTRACKED_FACE_INDEX,
+            )
             if hand_result and hand_result.hand_landmarks:
                 ff.hands_detected = len(hand_result.hand_landmarks)
                 ff.hand_velocity = self._compute_hand_velocity(hand_result.hand_landmarks)
@@ -5295,6 +5605,7 @@ class VideoFeatureExtractor:
         pose_quality: dict[int, float] | None = None,
         track_first_ms: dict[int, float] | None = None,
         track_last_ms: dict[int, float] | None = None,
+        merge_guard_h: float = 0.07,
     ) -> dict[int, int]:
         """
         Merge CentroidTracker track_ids that belong to the same physical person.
@@ -5307,10 +5618,11 @@ class VideoFeatureExtractor:
         so fragment tracks are always compared against the highest-quality
         embedding rather than an arbitrary earlier track.
 
-        Tiny-face guard: when either track in a pair has avg face height < 0.07
-        (face_area < 0.005, ~70px in 1080p), ArcFace produces noisy embeddings
-        that score 0.40-0.49 against unrelated faces. The effective threshold is
-        raised (floor 0.55 symmetric, 0.45 asymmetric) for those pairs.
+        Tiny-face guard: when either track in a pair has avg face height <
+        merge_guard_h (0.07 at 1080p ≈ 76px; scaled per quality tier by
+        VideoQuality), ArcFace produces noisy embeddings that score 0.40-0.49
+        against unrelated faces. The effective threshold is raised (floor 0.55
+        symmetric, 0.45 asymmetric) for those pairs.
 
         Pose discount: off-angle tracks (|yaw| > 30°) have degraded embeddings.
         _effective_thresh lowers the floor by up to 0.05 so same-person profile
@@ -5346,7 +5658,7 @@ class VideoFeatureExtractor:
             pq_b = pq.get(tid_b, 1.0)
             pose_discount = max(0.0, (0.7 - min(pq_a, pq_b)) * 0.10)
 
-            if min_fh >= 0.07:
+            if min_fh >= merge_guard_h:
                 # Both normal-sized: standard threshold minus pose discount
                 effective = max(threshold - pose_discount, 0.35)
                 # Cross-tile guard: two faces at clearly different screen positions
@@ -5364,7 +5676,7 @@ class VideoFeatureExtractor:
                         if pos_dist > 0.20:
                             effective = max(effective, 0.80)
                 return effective
-            if max_fh < 0.07:
+            if max_fh < merge_guard_h:
                 # SYMMETRIC: both tiny → strict floor minus small pose discount
                 floor = max(threshold, 0.55) - pose_discount
                 floor = max(floor, 0.40)
@@ -5376,13 +5688,15 @@ class VideoFeatureExtractor:
                 return floor
             # Score below floor but above noise floor (0.35): use grid position
             # as a second signal. Same grid tile (dist < 0.05) means same person.
+            # Return just under sim so the caller's `sim > eff` passes — returning
+            # `threshold` (always ≥ floor > sim) made this branch unreachable.
             if sim > 0.35 and centroids:
                 ca = centroids.get(tid_a)
                 cb = centroids.get(tid_b)
                 if ca and cb:
                     pos_dist = ((ca[0] - cb[0]) ** 2 + (ca[1] - cb[1]) ** 2) ** 0.5
                     if pos_dist < 0.05:
-                        return threshold  # same tile → allow merge
+                        return max(0.30, sim - 0.001)  # same tile → allow merge
             return floor
 
         # Dominant tracks (most frames) become canonical anchors first so that
@@ -5404,7 +5718,7 @@ class VideoFeatureExtractor:
                 fh_top = face_hs.get(top_tid, 1.0)
                 eff_thresh = _effective_thresh(tid, top_tid, top)
                 pos_note = ""
-                if min(fh_tid, fh_top) < 0.07 and top < eff_thresh and top > 0.35:
+                if min(fh_tid, fh_top) < merge_guard_h and top < eff_thresh and top > 0.35:
                     ca, cb = centroids.get(tid), centroids.get(top_tid)
                     if ca and cb:
                         d = ((ca[0] - cb[0]) ** 2 + (ca[1] - cb[1]) ** 2) ** 0.5
@@ -5445,6 +5759,61 @@ class VideoFeatureExtractor:
                 canon_embs[tid] = emb
 
         return canonical
+
+    POSITION_MERGE_MAX_DIST: float = 0.05
+
+    @classmethod
+    def _merge_tracks_by_position(
+        cls,
+        frames: "list[FrameFeatures]",
+        candidate_tids: "set[int]",
+        anchor_tids: "set[int]",
+    ) -> dict[int, int]:
+        """
+        Position fallback for tracks ArcFace could not embed.
+
+        A candidate merges into the anchor (embedded, post-merge canonical) track
+        whose mean centroid is within POSITION_MERGE_MAX_DIST and whose on-screen
+        time span does not overlap the candidate's — two tracks visible at the
+        same time are two people however close they sit. Nearest anchor wins.
+
+        Returns {candidate_tid: anchor_tid} for merged candidates only.
+        O(F + C·A) for F frames, C candidates, A anchors.
+        """
+        wanted = candidate_tids | anchor_tids
+        sx: dict[int, float] = defaultdict(float)
+        sy: dict[int, float] = defaultdict(float)
+        n: dict[int, int] = defaultdict(int)
+        first: dict[int, int] = {}
+        last: dict[int, int] = {}
+        for ff in frames:
+            tid = ff.face_index
+            if not ff.face_detected or tid not in wanted:
+                continue
+            sx[tid] += ff.face_centre_x
+            sy[tid] += ff.face_centre_y
+            n[tid] += 1
+            first.setdefault(tid, ff.timestamp_ms)
+            last[tid] = ff.timestamp_ms
+
+        merged: dict[int, int] = {}
+        for cand in candidate_tids:
+            if not n.get(cand):
+                continue
+            cx, cy = sx[cand] / n[cand], sy[cand] / n[cand]
+            best_tid, best_d = None, cls.POSITION_MERGE_MAX_DIST
+            for anchor in anchor_tids:
+                if not n.get(anchor):
+                    continue
+                if first[cand] <= last[anchor] and first[anchor] <= last[cand]:
+                    continue   # on screen together → different people
+                ax, ay = sx[anchor] / n[anchor], sy[anchor] / n[anchor]
+                d = ((cx - ax) ** 2 + (cy - ay) ** 2) ** 0.5
+                if d < best_d:
+                    best_tid, best_d = anchor, d
+            if best_tid is not None:
+                merged[cand] = best_tid
+        return merged
 
     @staticmethod
     def _cross_shot_merge(
@@ -5959,7 +6328,9 @@ class SpeakerFaceMapper:
         # work even with one speaker (the speaker's face scores high, others low).
         # Lip-sync correlation needs a silence baseline that only exists when
         # multiple speakers alternate, so it requires multi_speaker as well.
-        use_asd      = asd_scores is not None and multi_face
+        # An empty dict means ASD ran and failed — fall through to lip-sync /
+        # time-overlap instead of assigning every face from no data.
+        use_asd      = bool(asd_scores) and multi_face
         use_lip_sync = not use_asd and lip_activity_map is not None and multi_face and multi_speaker
 
         if use_asd:
@@ -5973,9 +6344,13 @@ class SpeakerFaceMapper:
                 lip_ft, lip_scores = self._lip_sync_assignment(
                     asd_missing, speakers, diar_segments, lip_activity_map
                 )
+                asd_linked = {s for s in face_to_speaker.values() if s.startswith("Speaker_")}
                 for fi in asd_missing:
                     if fi not in face_to_speaker or not face_to_speaker[fi].startswith("Speaker_"):
-                        face_to_speaker[fi]    = lip_ft.get(fi, f"Face_{fi}")
+                        lip_spk = lip_ft.get(fi, f"Face_{fi}")
+                        if lip_spk in asd_linked:
+                            continue   # keep face→speaker 1:1 — ASD already owns this speaker
+                        face_to_speaker[fi]    = lip_spk
                         assignment_scores[fi]  = lip_scores.get(fi, 0.0)
                 logger.debug(
                     "ASD partial fallback: lip-sync used for %d face(s) missing crops: %s",
@@ -6020,9 +6395,18 @@ class SpeakerFaceMapper:
         # diarization time-overlap in _extract_frames because lip-sync is unreliable
         # there (jaw saturation).  They take effect only when lip-sync produced no
         # confident result for that face, so a strong lip-sync score still wins.
+        # A speaker already linked to another face is skipped: the link must stay
+        # 1:1, otherwise two faces carry one voice and the downstream lock/registry
+        # keeps whichever it sees last.
+        linked_speakers = set(confident_face_to_speaker.values())
         for fi, spk in self._active_tile_face_to_speaker.items():
-            if fi not in confident_face_to_speaker and spk.startswith("Speaker_"):
+            if (
+                fi not in confident_face_to_speaker
+                and spk.startswith("Speaker_")
+                and spk not in linked_speakers
+            ):
                 confident_face_to_speaker[fi] = spk
+                linked_speakers.add(spk)
                 assignment_scores[fi] = 1.0  # sentinel — pre-assigned; always overwrite stale score
 
         # Group windows by Face_N — signal ownership stays on face tracks, not
@@ -6180,10 +6564,12 @@ class SpeakerFaceMapper:
                     i_end   = bisect.bisect_right(timestamps, seg_end)
                     speech_vals = values[i_start:i_end]
 
-                    total_possible = i_end - i_start
-                    if total_possible > 0 and len(speech_vals) < total_possible * 0.50:
-                        continue
-                    if not speech_vals:
+                    # Visibility gate: the face must be visible for at least half
+                    # of the samples the sampler would produce over this segment.
+                    # (Comparing against i_end - i_start — the samples that exist —
+                    # was always true.)
+                    expected_samples = seg_dur * TARGET_FPS / 1000.0
+                    if len(speech_vals) < expected_samples * 0.50:
                         continue
 
                     speech_mean = sum(speech_vals) / len(speech_vals)

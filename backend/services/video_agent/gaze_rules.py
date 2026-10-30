@@ -11,10 +11,11 @@ Research anchors:
 """
 import logging
 import math
+from typing import Optional
 
 from .base_rule_engine import BaseVideoRuleEngine
 from .feature_extractor import WindowFeatures
-from .calibration import FacialBaseline, BodyBaseline, GazeBaseline
+from .calibration import FacialBaseline, BodyBaseline, GazeBaseline, observed_blink_rate
 
 logger = logging.getLogger("nexus.video.gaze_rules")
 
@@ -40,6 +41,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
     ATTENTION_LOW_PCT      = 0.50  # on-screen % below this (but not distraction) = reduced
     CONTACT_BLOCK_WINDOWS  = 15    # 30s block (15 × 2s windows)
     MIN_GAZE_RATE          = 0.30  # skip window if face < 30%
+    BLINK_ROLLING_MS       = 30_000  # GAZE-BLINK-01 compares a rolling 30s rate, not one 2s window
 
     # GAZE-SYNC-01 thresholds
     SYNC_ALIGN_MS   = 3000  # two gaze breaks within 3s = "simultaneous"
@@ -51,6 +53,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         baselines: dict,
         session_id: str = "",
         meeting_type: str = "general",
+        video_quality: Optional[object] = None,
     ) -> list[dict]:
         signals: list[dict] = []
         for speaker_id, windows in windows_by_speaker.items():
@@ -59,7 +62,10 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                 speaker_id,
                 (None, None, GazeBaseline(speaker_id=speaker_id)),
             )
-            signals += [s for s in self._per_window_rules(windows, gaze_bl, speaker_id) if s is not None]
+            signals += [
+                s for s in self._per_window_rules(windows, gaze_bl, speaker_id, video_quality)
+                if s is not None
+            ]
             signals += [s for s in self._rule_screen_contact(windows, gaze_bl, speaker_id) if s is not None]
             signals += [s for s in self._rule_distraction(windows, gaze_bl, speaker_id) if s is not None]
 
@@ -75,9 +81,15 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         windows: list[WindowFeatures],
         bl: GazeBaseline,
         speaker_id: str,
+        video_quality: Optional[object] = None,
     ) -> list[dict]:
+        """`windows` must be sorted by window_start_ms (evaluate() sorts them)."""
         signals: list[dict] = []
-        for w in windows:
+        # Rolling blink window: two pointers over the sorted windows → O(W).
+        left = 0
+        for right, w in enumerate(windows):
+            while windows[left].window_end_ms < w.window_end_ms - self.BLINK_ROLLING_MS:
+                left += 1
             if w.face_detection_rate < self.MIN_GAZE_RATE:
                 continue
             self._current_w = w
@@ -85,12 +97,21 @@ class GazeRuleEngine(BaseVideoRuleEngine):
             # calibration_confidence is already enforced by MIN_GAZE_RATE above; using it as
             # a direct multiplier here permanently halves all gaze confidence when baselines
             # are sparse, pushing signals below the 0.30 display threshold.
-            conf_mult = w.face_detection_rate
+            conf_mult = w.face_detection_rate * self._face_quality_mult(
+                w.face_box_area_mean, video_quality
+            )
+            rolling_bpm = observed_blink_rate(
+                [x for x in windows[left : right + 1] if x.face_detection_rate >= self.MIN_GAZE_RATE]
+            )
 
             window_signals: list[dict] = []
             window_signals += self._rule_gaze_direction(w, bl, speaker_id, conf_mult)
-            window_signals += self._rule_blink_rate(w, bl, speaker_id, conf_mult)
-            window_signals += self._rule_attention(w, bl, speaker_id, conf_mult)
+            if rolling_bpm is not None:
+                window_signals += self._rule_blink_rate(w, bl, speaker_id, conf_mult, rolling_bpm)
+            window_signals += self._rule_attention(
+                w, bl, speaker_id, conf_mult,
+                rolling_bpm if rolling_bpm is not None else w.blink_rate_bpm,
+            )
 
             signals += [s for s in window_signals if s is not None]
 
@@ -168,20 +189,24 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         bl: GazeBaseline,
         speaker_id: str,
         conf_mult: float,
+        rolling_bpm: float,
     ) -> list[dict]:
         """
         GAZE-BLINK-01: blink rate deviation from per-speaker baseline.
         Fast blinks > 1.5× baseline → autonomic stress response.
         Slow blinks < 0.5× baseline → fatigue or intense focus.
+
+        Compares the rolling BLINK_ROLLING_MS rate ending at this window: a single
+        2s window holds 0-2 blinks (0/30/60 bpm), which can't express a ratio.
         """
         baseline_bpm = max(bl.blink_rate_bpm, 15.0)
-        ratio = w.blink_rate_bpm / baseline_bpm
+        ratio = rolling_bpm / baseline_bpm
 
         if ratio >= self.BLINK_FAST_THRESHOLD:
             label = "elevated_blink_rate"
             confidence = min((ratio - 1.0) * 0.3 * conf_mult, 0.60)
             deviation = min(ratio - 1.0, 1.0)  # 0–1: how far above baseline
-        elif ratio <= self.BLINK_SLOW_THRESHOLD and w.blink_rate_bpm > 0:
+        elif ratio <= self.BLINK_SLOW_THRESHOLD and rolling_bpm > 0:
             label = "suppressed_blink_rate"
             confidence = min((1.0 - ratio) * 0.3 * conf_mult, 0.50)
             deviation = min(1.0 - ratio, 1.0)  # 0–1: how far below baseline
@@ -198,7 +223,9 @@ class GazeRuleEngine(BaseVideoRuleEngine):
             window_start_ms=w.window_start_ms,
             window_end_ms=w.window_end_ms,
             metadata={
-                "blink_rate_bpm": round(w.blink_rate_bpm, 2),
+                "blink_rate_bpm": round(rolling_bpm, 2),
+                "window_blink_rate_bpm": round(w.blink_rate_bpm, 2),
+                "rolling_window_s": self.BLINK_ROLLING_MS // 1000,
                 "baseline_bpm": round(baseline_bpm, 2),
                 "ratio": round(ratio, 3),
             },
@@ -210,9 +237,11 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         bl: GazeBaseline,
         speaker_id: str,
         conf_mult: float,
+        blink_bpm: float,
     ) -> list[dict]:
         """
         GAZE-ATT-01: 4-factor composite attention score (G-4, Rayner 1998).
+        blink_bpm is the rolling blink rate (see GAZE-BLINK-01).
           F1 screen_engagement (0.35) — on-screen gaze %
           F2 gaze_stability    (0.20) — low variance = focused
           F3 blink_normalcy    (0.20) — deviation from baseline penalises
@@ -226,7 +255,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
 
         # F3: blink rate normalcy — deviation from baseline penalises
         baseline_bpm = max(bl.blink_rate_bpm, 15.0)
-        blink_ratio  = w.blink_rate_bpm / baseline_bpm if baseline_bpm > 0 else 1.0
+        blink_ratio  = blink_bpm / baseline_bpm if baseline_bpm > 0 else 1.0
         f3_blink     = max(0.0, 1.0 - abs(blink_ratio - 1.0))
 
         # F4: inverse gaze shift magnitude (less deviation = more on-task)

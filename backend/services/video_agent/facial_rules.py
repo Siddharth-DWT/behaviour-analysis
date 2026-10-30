@@ -110,6 +110,7 @@ class FacialRuleEngine(BaseVideoRuleEngine):
         baselines: dict,
         session_id: str = "",
         meeting_type: str = "general",
+        video_quality: Optional[object] = None,
     ) -> list[dict]:
         signals: list[dict] = []
         for speaker_id, windows in windows_by_speaker.items():
@@ -137,6 +138,10 @@ class FacialRuleEngine(BaseVideoRuleEngine):
                 face_lum = getattr(w, "face_luminance", 0.5)
                 if face_lum < 0.35:
                     conf_mult *= 0.85
+
+                # Quality-adaptive: small faces admitted by the PRISTINE tier have
+                # noisier blendshapes (no-op in every other tier).
+                conf_mult *= self._face_quality_mult(w.face_box_area_mean, video_quality)
 
                 window_signals: list[dict] = []
                 window_signals += self._rule_emotion(w, facial_bl, speaker_id, conf_mult)

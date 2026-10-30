@@ -177,6 +177,7 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         session_id: str = "",
         meeting_type: str = "general",
         extra_signals: Optional[list[dict]] = None,
+        video_quality: Optional[object] = None,  # accepted for the shared interface; body confidence is capped per profile instead
     ) -> list[dict]:
         signals: list[dict] = []
         state_machines: dict[str, PostureStateMachine] = {}
@@ -287,9 +288,15 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         if len(w.head_pitch_seq) < 4:
             return signals
 
-        fps = _DEFAULT_FPS
-        pitch_vel = list(np.diff(w.head_pitch_seq) * fps)
-        yaw_vel   = list(np.diff(w.head_yaw_seq) * fps)
+        # Velocity from real frame spacing: a dropped detection doubles the gap,
+        # and a fixed 5 fps divisor would double the apparent velocity.
+        ts = w.head_seq_ts_ms
+        if len(ts) == len(w.head_pitch_seq):
+            dt_s = np.maximum(np.diff(np.asarray(ts, dtype=np.float64)) / 1000.0, 1e-3)
+        else:
+            dt_s = np.full(len(w.head_pitch_seq) - 1, 1.0 / _DEFAULT_FPS)
+        pitch_vel = list(np.diff(w.head_pitch_seq) / dt_s)
+        yaw_vel   = list(np.diff(w.head_yaw_seq) / dt_s)
 
         pitch_crossings = _count_zero_crossings(pitch_vel)
         yaw_crossings   = _count_zero_crossings(yaw_vel)

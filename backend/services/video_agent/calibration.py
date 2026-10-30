@@ -20,7 +20,7 @@ from typing import Optional
 
 import numpy as np
 
-from .feature_extractor import WindowFeatures
+from .feature_extractor import TARGET_FPS, WindowFeatures
 
 logger = logging.getLogger("nexus.video.calibration")
 
@@ -37,6 +37,32 @@ DEFAULT_SCREEN_ENGAGEMENT: float = 0.65
 
 # Camera-screen vertical offset on laptops (degrees down from camera to screen)
 DEFAULT_CAMERA_SCREEN_OFFSET_Y: float = 0.08   # normalised iris units
+
+# Pooled blink rates need this much observed face time to be meaningful
+# (a 2s window holds 0-2 blinks, i.e. 0/30/60 bpm — far too quantised alone).
+MIN_BLINK_OBSERVED_MIN: float = 0.25
+
+
+def observed_blink_rate(
+    windows: "list[WindowFeatures]",
+    fps: float = TARGET_FPS,
+) -> Optional[float]:
+    """
+    Blinks per minute pooled over windows: total blinks / total observed face time.
+
+    Observed time is each window's face frames / fps — not the nominal 2s window —
+    and windows with zero blinks count (excluding them biased every baseline up).
+    Returns None when less than MIN_BLINK_OBSERVED_MIN of face time is available.
+    """
+    blinks = 0
+    frames = 0
+    for w in windows:
+        blinks += w.blink_count
+        frames += w.frame_count
+    minutes = frames / max(fps, 1e-6) / 60.0
+    if minutes < MIN_BLINK_OBSERVED_MIN:
+        return None
+    return blinks / minutes
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -252,12 +278,10 @@ class VideoCalibrationModule:
         )
 
         # ── Blink rate ─────────────────────────────────────────────────────────
-        blink_rates = [w.blink_rate_bpm for w in face_wins if w.blink_rate_bpm > 0]
-        if blink_rates:
-            # Clip extreme outliers (>60 bpm is measurement noise, not real blinking)
-            clipped = [b for b in blink_rates if b <= 60.0]
-            if clipped:
-                baseline.blink_rate_bpm = float(np.mean(clipped))
+        pooled_bpm = observed_blink_rate(face_wins)
+        # >60 bpm pooled is measurement noise, not real blinking — keep the default.
+        if pooled_bpm is not None and pooled_bpm <= 60.0:
+            baseline.blink_rate_bpm = float(pooled_bpm)
 
         # ── EAR (open-eye baseline) ─────────────────────────────────────────────
         ears = [w.ear_mean for w in face_wins if w.ear_mean > 0.15]
@@ -340,9 +364,9 @@ class VideoCalibrationModule:
             baseline.screen_engagement_rate = float(np.mean(eng_vals))
 
         # Baseline blink rate (mirrors facial baseline)
-        blinks = [w.blink_rate_bpm for w in gaze_wins if 0 < w.blink_rate_bpm <= 60]
-        if blinks:
-            baseline.blink_rate_bpm = float(np.mean(blinks))
+        pooled_bpm = observed_blink_rate(gaze_wins)
+        if pooled_bpm is not None and pooled_bpm <= 60.0:
+            baseline.blink_rate_bpm = float(pooled_bpm)
 
         # Gaze stability
         gx_stds = [w.gaze_x_std for w in gaze_wins if w.gaze_x_std > 0]

@@ -63,9 +63,11 @@ def test_positive_lip_sync_assignment_is_exported_as_identity_link():
         {"speaker": "Speaker_0", "start_ms": 0, "end_ms": 1000},
         {"speaker": "Speaker_1", "start_ms": 1000, "end_ms": 2000},
     ]
+    # 5 fps samples (the extractor's TARGET_FPS) so each 1s segment passes the
+    # mapper's visibility gate (≥ 50% of the expected samples present).
     lip_activity_map = {
-        0: [(250, 0.80), (1250, 0.10)],
-        1: [(250, 0.10), (1250, 0.80)],
+        0: [(t, 0.80 if t < 1000 else 0.10) for t in range(0, 2000, 200)],
+        1: [(t, 0.10 if t < 1000 else 0.80) for t in range(0, 2000, 200)],
     }
 
     _, lip_sync_scores, face_to_speaker = mapper.assign(

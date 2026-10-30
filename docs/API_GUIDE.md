@@ -104,7 +104,7 @@ Response (returns immediately — analysis runs in the background):
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
 | `file` | ✅ | — | The media file (see formats below). Max **300 MB**. |
-| `meeting_type` | — | `sales_call` | Analysis profile: `sales_call`, `interview`, `general`, `interrogation_video`, … |
+| `meeting_type` | — | `sales_call` | Analysis profile: `sales_call`, `interview`, `general`, `interrogation_video`, … It also **caps how many faces video analysis tracks**: `sales_call` = 3, `interview` / `podcast` / `debate` = 4, `internal` / `client_meeting` / `meeting` = 10. Faces beyond the cap (smallest first) get no visual signals — pick a profile whose cap covers everyone on screen. |
 | `title` | — | filename | Human label for the session. |
 | `callback_url` | — | — | One-off webhook URL for **this** run (see §6). Must be public HTTPS. |
 | `retain_media` | — | `false` | `false` = the uploaded file is **deleted after analysis** (only signals/report are kept). `true` = keep it (enables video playback in the dashboard). For an **audio-only** file (`.wav`/`.mp3`/`.m4a`/`.flac`/`.ogg`) submitted here with `retain_media=true`, the file is kept **indefinitely** rather than swept after `RECORDING_RETENTION_DAYS` — this only applies to files submitted via `/v1/analyze`; video files, and anything uploaded through the dashboard, still follow the normal 3-day sweep. |

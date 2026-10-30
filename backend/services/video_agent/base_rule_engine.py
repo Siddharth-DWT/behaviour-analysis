@@ -26,6 +26,7 @@ class BaseVideoRuleEngine(ABC):
         baselines: dict,
         session_id: str = "",
         meeting_type: str = "general",
+        video_quality: Optional[object] = None,
     ) -> list[dict]:
         """
         Run all rules for every speaker.
@@ -35,10 +36,35 @@ class BaseVideoRuleEngine(ABC):
             baselines:          {speaker_id: (FacialBaseline, BodyBaseline, GazeBaseline)}
             session_id:         for logging
             meeting_type:       "sales" | "interview" | "general"
+            video_quality:      VideoQuality from the extractor, or None
 
         Returns:
             list of Signal.to_dict()
         """
+
+    @staticmethod
+    def _face_quality_mult(face_box_area: float, video_quality: Optional[object]) -> float:
+        """
+        Per-face confidence multiplier for quality-adaptive tracking.
+
+        Only active in the PRISTINE tier (≥1440p sharp video), where the tracker
+        admits faces down to 90px instead of the standard 153px. Blendshape and
+        gaze predictions are less reliable in that newly admitted band, so
+        confidence ramps from 0.6 at the admission gate (min_track_area) to 1.0 at
+        the standard gate (quality_mult_ceiling_area). For every other tier the
+        ceiling equals the gate, so the range is empty and this returns 1.0, as it
+        does when video_quality is None.
+        """
+        if video_quality is None:
+            return 1.0
+        min_area = getattr(video_quality, "min_track_area", 0.0)
+        ceiling = getattr(video_quality, "quality_mult_ceiling_area", min_area)
+        if ceiling <= min_area or face_box_area >= ceiling:
+            return 1.0
+        if face_box_area <= min_area:
+            return 0.6
+        t = (face_box_area - min_area) / (ceiling - min_area)
+        return round(0.6 + 0.4 * max(0.0, min(1.0, t)), 4)
 
     def _make_signal(
         self,
