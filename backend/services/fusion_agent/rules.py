@@ -89,6 +89,7 @@ class FusionRuleEngine:
         window_end_ms: int = 0,
         content_type: str = "sales_call",
         profile: "ContentTypeProfile | None" = None,
+        conversation_signals: Optional[list[dict]] = None,
     ) -> list[dict]:
         """
         Run all fusion rules for a speaker given their recent signals.
@@ -98,6 +99,8 @@ class FusionRuleEngine:
             voice_signals: Recent voice agent signals for this speaker
             language_signals: Recent language agent signals for this speaker
             video_signals: Recent video agent signals (facial/gaze/body) — Phase 2E
+            conversation_signals: Conversation Agent signals (dominance_score,
+                response_latency_pattern, …) — read by FUSION-10 and FUSION-11
             window_start_ms: Fusion window start
             window_end_ms: Fusion window end
             content_type: Meeting type for content-aware gating
@@ -110,6 +113,7 @@ class FusionRuleEngine:
             profile = ContentTypeProfile(content_type)
 
         video_signals = video_signals or []
+        conversation_signals = conversation_signals or []
         signals = []
 
         def _maybe_append(rule_id: str, result: dict | None, signal_type: str):
@@ -120,11 +124,11 @@ class FusionRuleEngine:
             conf = round(result["confidence"], 4)
             if profile:
                 conf = round(profile.apply_confidence(rule_id, conf), 4)
-            renamed = profile.rename_signal(signal_type) if profile else signal_type
+            # Canonical type; display renames happen at the output boundary.
             signals.append({
                 "agent": "fusion",
                 "speaker_id": speaker_id,
-                "signal_type": renamed,
+                "signal_type": signal_type,
                 "value": round(result["score"], 4),
                 "value_text": result["level"],
                 "confidence": conf,
@@ -191,12 +195,12 @@ class FusionRuleEngine:
             # FUSION-10: Response Latency × Facial Stress → Processing Load
             if not (profile and profile.is_gated("FUSION-10")):
                 max_conf = profile.get_threshold("FUSION-10", "max_confidence", 0.60) if profile else 0.60
-                _maybe_append("FUSION-10", self._rule_fusion_10(language_signals, video_signals, max_conf), "processing_load")
+                _maybe_append("FUSION-10", self._rule_fusion_10(conversation_signals, video_signals, max_conf), "processing_load")
 
             # FUSION-11: Dominance Score × Gaze Avoidance → Anxiety Under Pressure
             if not (profile and profile.is_gated("FUSION-11")):
                 max_conf = profile.get_threshold("FUSION-11", "max_confidence", 0.65) if profile else 0.65
-                _maybe_append("FUSION-11", self._rule_fusion_11(language_signals, video_signals, max_conf), "dominance_anxiety")
+                _maybe_append("FUSION-11", self._rule_fusion_11(conversation_signals, video_signals, max_conf), "dominance_anxiety")
 
             # FUSION-12: Interruption × Body Lean → Interrupt Intent
             if not (profile and profile.is_gated("FUSION-12")):
@@ -1174,9 +1178,14 @@ class FusionRuleEngine:
     # Max confidence: 0.60
     # ════════════════════════════════════════════════════════
 
+    # Conversation CONVO-LAT-01 labels that mean slow responses (value = avg ms).
+    _DELAYED_LATENCY_LABELS = frozenset({"delayed_responses"})
+    # Normalises avg latency (ms) to a 0-1 score: 3 s ≈ clearly delayed.
+    _LATENCY_SCORE_MS = 3000.0
+
     def _rule_fusion_10(
         self,
-        language_signals: list[dict],
+        conversation_signals: list[dict],
         video_signals: list[dict],
         max_confidence: float = 0.60,
     ) -> Optional[dict]:
@@ -1185,10 +1194,12 @@ class FusionRuleEngine:
         not just thoughtfulness. The face confirms it's stress-driven delay.
         """
         ALIGN_MS = 15_000
+        # CONVO-LAT-01 emits response_latency_pattern whose value is the average
+        # latency in MILLISECONDS — filter on the delayed label, not on value.
         latency_sigs = [
-            s for s in language_signals
-            if s.get("signal_type") == "response_latency"
-            and _to_float(s.get("value", 0)) > 0.50
+            s for s in conversation_signals
+            if s.get("signal_type") == "response_latency_pattern"
+            and (s.get("value_text") or "") in self._DELAYED_LATENCY_LABELS
         ]
         f_stress_sigs = [
             s for s in video_signals
@@ -1212,7 +1223,9 @@ class FusionRuleEngine:
         if not aligned:
             return None
 
-        max_latency = max(_to_float(s.get("value", 0)) for s in latency_sigs)
+        max_latency = min(
+            max(_to_float(s.get("value", 0)) for s in latency_sigs) / self._LATENCY_SCORE_MS, 1.0,
+        )
         max_face_stress = max(_to_float(s.get("value", 0)) for s in f_stress_sigs)
 
         score = min((max_latency + max_face_stress) / 2.0, 1.0)
@@ -1245,7 +1258,7 @@ class FusionRuleEngine:
 
     def _rule_fusion_11(
         self,
-        language_signals: list[dict],
+        conversation_signals: list[dict],
         video_signals: list[dict],
         max_confidence: float = 0.65,
     ) -> Optional[dict]:
@@ -1256,7 +1269,7 @@ class FusionRuleEngine:
         """
         ALIGN_MS = 12_000
         dominance_sigs = [
-            s for s in language_signals
+            s for s in conversation_signals          # CONVO-DOM-01
             if s.get("signal_type") == "dominance_score"
             and _to_float(s.get("value", 0)) > 0.55
         ]

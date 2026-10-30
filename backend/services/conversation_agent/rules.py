@@ -93,7 +93,9 @@ class ConversationRuleEngine:
         signals = []
 
         def _apply_profile(rule_id: str, raw_signals: list[dict]) -> list[dict]:
-            """Filter, rename, and adjust confidence for a batch of signals."""
+            """Filter and adjust confidence for a batch of signals. Labels stay
+            canonical — content-type renames are applied at the output boundary
+            (ContentTypeProfile.rename_output) so consumers can match them."""
             if not profile:
                 return raw_signals
             if profile.is_gated(rule_id):
@@ -101,7 +103,6 @@ class ConversationRuleEngine:
             result = []
             for s in raw_signals:
                 s["confidence"] = profile.apply_confidence(rule_id, s.get("confidence", 0.5))
-                s["value_text"] = profile.rename_signal(s.get("value_text", ""))
                 result.append(s)
             return result
 
@@ -109,10 +110,13 @@ class ConversationRuleEngine:
         per_pair = features.get("per_pair", {})
         session = features.get("session", {})
 
-        window_start_ms = 0
-        window_end_ms = session.get("total_duration_ms", 0)
+        # Session-level signals span the conversation's real first→last segment
+        # (fusion matches them against time-local voice/video signals).
+        window_start_ms = session.get("start_ms", 0)
+        window_end_ms = session.get("end_ms", session.get("total_duration_ms", 0))
+        total_duration_ms = session.get("total_duration_ms", window_end_ms - window_start_ms)
         speakers = list(per_speaker.keys())
-        duration_minutes = window_end_ms / 60000.0 if window_end_ms > 0 else 0
+        duration_minutes = total_duration_ms / 60000.0 if total_duration_ms > 0 else 0
 
         # Read content-type thresholds once; pass to rule methods below
         mono_per_min   = profile.get_threshold("CONVO-TURN-01", "monologue_per_min", 2.0) if profile else 2.0

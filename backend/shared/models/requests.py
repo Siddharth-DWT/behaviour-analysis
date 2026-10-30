@@ -111,6 +111,9 @@ class FusionAnalyseRequest(BaseModel):
     """POST /analyse — run fusion on pre-collected signals."""
     voice_signals: list[FusionSignalInput] = []
     language_signals: list[FusionSignalInput] = []
+    # Conversation Agent output (dominance, response latency, …) — FUSION-10/-11,
+    # compound and temporal patterns read these.
+    conversation_signals: list[FusionSignalInput] = []
     session_id: Optional[str] = None
     meeting_type: Optional[str] = "sales_call"
     content_type: Optional[str] = None

@@ -252,7 +252,7 @@ class AnalysisPipeline:
         except Exception as exc:
             logger.warning("[%s] Speaker upsert failed: %s", session_id, exc)
 
-        await self._persist_signals(session_id, voice_signals, speaker_map, "voice", pool)
+        await self._persist_signals(session_id, voice_signals, speaker_map, "voice", pool, content_type=meeting_type)
 
         transcript_segments = _extract_transcript_segments(voice_result)
         if transcript_segments:
@@ -382,7 +382,7 @@ class AnalysisPipeline:
             language_signals = lang_outcome.get("signals", [])
             language_summary = lang_outcome.get("summary", {})
             logger.info("[%s] Language: %d signals", session_id, len(language_signals))
-            await self._persist_signals(session_id, language_signals, speaker_map, "language", pool)
+            await self._persist_signals(session_id, language_signals, speaker_map, "language", pool, content_type=meeting_type)
 
         # ── Step 3: Conversation (sequential — needs language signals) ────────
         await self._set_step(session_id, "conversation")
@@ -410,7 +410,7 @@ class AnalysisPipeline:
             except Exception as exc:
                 agent_status["conversation"] = "failed"
                 logger.warning("[%s] Conversation Agent failed (continuing): %s", session_id, exc)
-            await self._persist_signals(session_id, conversation_signals, speaker_map, "conversation", pool)
+            await self._persist_signals(session_id, conversation_signals, speaker_map, "conversation", pool, content_type=meeting_type)
         elif not run_behavioural:
             logger.info("[%s] Behavioural off — skipping Conversation", session_id)
         else:
@@ -631,7 +631,7 @@ class AnalysisPipeline:
                     "[%s] Excluded %d unregistered Face_* — dropped %d signals",
                     session_id, len(unregistered_faces), before - len(video_signals),
                 )
-            await self._persist_signals(session_id, video_signals, video_speaker_map, "video", pool)
+            await self._persist_signals(session_id, video_signals, video_speaker_map, "video", pool, content_type=meeting_type)
 
         # Write display names to Redis for overlay burn (replaces HTTP POST to video agent)
         if speaker_identity_map:
@@ -696,6 +696,10 @@ class AnalysisPipeline:
                             FusionSignalInput(**_to_fusion_input(s, "language"))
                             for s in language_signals
                         ],
+                        conversation_signals=[
+                            FusionSignalInput(**_to_fusion_input(s, "conversation"))
+                            for s in conversation_signals
+                        ],
                         session_id=session_id,
                         meeting_type=meeting_type,
                         generate_report=True,
@@ -721,7 +725,7 @@ class AnalysisPipeline:
             logger.info("[%s] Behavioural off — skipping Fusion", session_id)
         _t_fusion = time.monotonic() - _t0
 
-        await self._persist_signals(session_id, fusion_signals, video_speaker_map, "fusion", pool)
+        await self._persist_signals(session_id, fusion_signals, video_speaker_map, "fusion", pool, content_type=meeting_type)
 
         # Back-fill speaker_appearances stats now all signals are persisted
         if speaker_embeddings:
@@ -734,7 +738,12 @@ class AnalysisPipeline:
         if alerts:
             try:
                 from core.database import insert_alerts
-                count = await insert_alerts(session_id, alerts, video_speaker_map)
+                _alert_profile = _profile_for(meeting_type)
+                stored_alerts = [
+                    {**a, "alert_type": _alert_profile.rename_signal(a.get("alert_type", ""))}
+                    for a in alerts
+                ] if _alert_profile is not None else alerts
+                count = await insert_alerts(session_id, stored_alerts, video_speaker_map)
                 logger.info("[%s] Persisted %d alerts", session_id, count)
             except Exception as exc:
                 logger.warning("[%s] Alert persist failed: %s", session_id, exc)
@@ -790,9 +799,11 @@ class AnalysisPipeline:
                 run_behavioural=run_behavioural,
                 run_knowledge_graph=analysis_config.get("run_knowledge_graph", True),
                 transcript_segments=transcript_segments,
-                all_signals=(
+                # Same display names as the persisted rows (knowledge chunks / graph).
+                all_signals=_display_signals(
+                    meeting_type,
                     voice_signals + language_signals + conversation_signals
-                    + video_signals + fusion_signals
+                    + video_signals + fusion_signals,
                 ),
                 entities=entities,
                 report_content=report_content,
@@ -1053,9 +1064,15 @@ class AnalysisPipeline:
         speaker_map: dict,
         label: str,
         pool,
+        content_type: Optional[str] = None,
     ) -> None:
         if not signals:
             return
+        # Output boundary: content-type display names are applied to copies here
+        # (in memory every agent works with canonical names).
+        profile = _profile_for(content_type)
+        if profile is not None:
+            signals = [profile.rename_output(s, label) for s in signals]
         try:
             from core.database import insert_signals
             await pool.execute(
@@ -1267,6 +1284,23 @@ def _build_session_face_locks(
         )
 
     return locked_f2s, locked_s2f
+
+
+def _profile_for(content_type: Optional[str]):
+    """ContentTypeProfile for display renames, or None when unavailable."""
+    if not content_type:
+        return None
+    try:
+        from shared.config.content_type_profile import ContentTypeProfile
+        return ContentTypeProfile(content_type)
+    except Exception:
+        return None
+
+
+def _display_signals(content_type: Optional[str], signals: list[dict]) -> list[dict]:
+    """Renamed copies of signals for output (each by its own agent's rename policy)."""
+    profile = _profile_for(content_type)
+    return [profile.rename_output(s) for s in signals] if profile is not None else signals
 
 
 def _rekey_video_for_fusion(

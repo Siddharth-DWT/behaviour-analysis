@@ -140,6 +140,7 @@ class FusionAgentService(BaseAgentService):
 
             voice_dicts = [s.model_dump() for s in request.voice_signals]
             language_dicts = [s.model_dump() for s in request.language_signals]
+            conversation_dicts = [s.model_dump() for s in (request.conversation_signals or [])]
 
             # Gateway bundles video signals in voice_dicts with agent="video"
             video_dicts = [s for s in voice_dicts if s.get("agent") == "video"]
@@ -181,12 +182,18 @@ class FusionAgentService(BaseAgentService):
             for agent_key, sigs in (("voice", pure_voice_dicts), ("language", language_dicts), ("video", video_dicts)):
                 for sig in sigs:
                     by_speaker[sig.get("speaker_id", "")][agent_key].append(sig)
+            # Pair-level conversation signals (speaker_id "A__B", e.g. response
+            # latency) describe both members, so each member's bucket gets them.
+            for sig in conversation_dicts:
+                for member in str(sig.get("speaker_id", "")).split("__"):
+                    by_speaker[member]["conversation"].append(sig)
 
             def _analyse_speaker(speaker_id: str) -> dict:
                 """CPU-bound; runs in a worker thread (engines are stateless)."""
                 speaker_voice = by_speaker[speaker_id]["voice"]
                 speaker_language = by_speaker[speaker_id]["language"]
                 speaker_video = by_speaker[speaker_id]["video"]
+                speaker_conversation = by_speaker[speaker_id]["conversation"]
 
                 if not speaker_voice and not speaker_language:
                     if not speaker_video:
@@ -196,7 +203,7 @@ class FusionAgentService(BaseAgentService):
                     # patterns and the unified state need voice/language input.
                     video_only = run_pairwise(
                         rule_engine, speaker_id, [], [], speaker_video,
-                        content_type, _profile, require_audio=False,
+                        content_type, _profile, video_only=True,
                     )
                     return {
                         "signals": video_only,
@@ -208,13 +215,16 @@ class FusionAgentService(BaseAgentService):
                 # (each signal stamped with its window; consecutive firings merged).
                 fusion_signals = run_pairwise(
                     rule_engine, speaker_id, speaker_voice, speaker_language, speaker_video,
-                    content_type, _profile,
+                    content_type, _profile, conversation=speaker_conversation,
                 )
 
                 # Compound patterns — per-segment evaluation with ±5s signal window
                 compound_signals: list[dict] = []
                 if compound_engine is not None:
-                    all_speaker_sigs = speaker_voice + speaker_language + speaker_video + fusion_signals
+                    all_speaker_sigs = (
+                        speaker_voice + speaker_language + speaker_video
+                        + speaker_conversation + fusion_signals
+                    )
                     COMPOUND_ALIGN_MS = 5_000
                     segment_windows: set[tuple[int, int]] = {
                         (s.get("window_start_ms", 0), s.get("window_end_ms", 0))
@@ -242,8 +252,10 @@ class FusionAgentService(BaseAgentService):
                             language_signals=[s for s in seg_sigs if s.get("agent") == "language"],
                             video_signals=[s for s in seg_sigs if s.get("agent") in ("facial", "body", "gaze", "video")],
                             fusion_signals=[s for s in seg_sigs if s.get("agent") == "fusion"],
+                            conversation_signals=[s for s in seg_sigs if s.get("agent") == "conversation"],
                             window_start_ms=min(_starts),
                             window_end_ms=max(_ends),
+                            profile=_profile,
                         ))
 
                     # Session-wide frequency cap — highest-confidence per signal_type
@@ -294,7 +306,7 @@ class FusionAgentService(BaseAgentService):
 
             # ── Step 2.5: Temporal patterns (session-level) ─────────────────────
             if self._temporal_engine is not None:
-                all_source = pure_voice_dicts + language_dicts + video_dicts
+                all_source = pure_voice_dicts + language_dicts + video_dicts + conversation_dicts
                 session_start_ms = min(
                     (_to_int(s.get("window_start_ms", 0)) for s in all_source), default=0
                 )
@@ -304,6 +316,7 @@ class FusionAgentService(BaseAgentService):
                         all_signals=[s for s in all_source if s.get("speaker_id") == sid],
                         session_start_ms=session_start_ms,
                         session_end_ms=ref_time,
+                        profile=_profile,
                     )
                     all_fusion_signals.extend(temporal_sigs)
 
@@ -311,7 +324,7 @@ class FusionAgentService(BaseAgentService):
             if content_type == "interrogation_video":
                 try:
                     from services.fusion_agent.interrogation_patterns import InterrogationCompoundPatterns
-                    all_source = pure_voice_dicts + language_dicts + video_dicts
+                    all_source = pure_voice_dicts + language_dicts + video_dicts + conversation_dicts
                     interrog_compound = InterrogationCompoundPatterns().evaluate(
                         all_signals=all_source + all_fusion_signals,
                         speakers=speakers,
@@ -333,7 +346,7 @@ class FusionAgentService(BaseAgentService):
             if content_type == "interrogation_video":
                 try:
                     from services.fusion_agent.interrogation_patterns import FalseConfessionRiskAssessor
-                    all_source = pure_voice_dicts + language_dicts + video_dicts
+                    all_source = pure_voice_dicts + language_dicts + video_dicts + conversation_dicts
                     risk_signals = FalseConfessionRiskAssessor().evaluate(
                         all_signals=all_source + all_fusion_signals,
                         speakers=speakers,
@@ -436,7 +449,11 @@ class FusionAgentService(BaseAgentService):
                     speakers=speakers,
                     voice_summary=request.voice_summary or {},
                     language_summary=request.language_summary or {},
-                    fusion_signals=all_fusion_signals,
+                    # Report wording uses the content-type display names.
+                    fusion_signals=(
+                        [_profile.rename_output(f) for f in all_fusion_signals]
+                        if _profile is not None else all_fusion_signals
+                    ),
                     unified_states=all_unified_states,
                     meeting_type=content_type,
                     entities=entities,
@@ -518,7 +535,7 @@ def _create_alert(
     SALES_ONLY = {
         ("urgency_authenticity", "manufactured_urgency"),
         ("urgency_authenticity", "ambiguous_urgency"),
-        ("credibility_assessment", "credibility_concern"),
+        ("stress_sentiment_incongruence", "credibility_concern"),
     }
     if (sig_type, value_text) in SALES_ONLY and content_type not in ("sales_call", "pitch", "presentation"):
         return None
@@ -529,7 +546,8 @@ def _create_alert(
             return None
 
     alert_map = {
-        "credibility_assessment": {
+        # FUSION-02 (signal type stress_sentiment_incongruence; was credibility_assessment)
+        "stress_sentiment_incongruence": {
             "credibility_concern": {"severity": "orange", "title": "Content-Voice Incongruence",
                 "description": "Positive language detected alongside elevated vocal stress. This may indicate discomfort with the stated position."},
             "mild_incongruence": {"severity": "yellow", "title": "Mild Content-Voice Mismatch",

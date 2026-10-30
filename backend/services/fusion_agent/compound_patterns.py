@@ -92,26 +92,39 @@ class CompoundPatternEngine:
         fusion_signals: list[dict],
         window_start_ms: int,
         window_end_ms: int,
+        profile=None,
+        conversation_signals: Optional[list[dict]] = None,
     ) -> list[dict]:
-        all_signals = voice_signals + language_signals + video_signals + fusion_signals
+        """
+        profile: ContentTypeProfile — a pattern C-NN is skipped when the profile
+        gates COMPOUND-NN (e.g. COMPOUND-12 deception_cluster for interview and
+        interrogation_video).
+        """
+        all_signals = (
+            voice_signals + language_signals + video_signals + fusion_signals
+            + (conversation_signals or [])
+        )
 
+        # (profile gate id, pattern)
         patterns = [
-            self._c01_genuine_engagement,
-            self._c02_active_disengagement,
-            self._c03_emotional_suppression,
-            self._c04_decision_engagement,
-            self._c05_cognitive_overload,
-            self._c06_conflict_escalation,
-            self._c07_verbal_nonverbal_discordance,
-            self._c08_peak_performance,
-            self._c09_rapport_building,
-            self._c10_dominance_display,
-            self._c11_submission_signal,
-            self._c12_deception_cluster,
+            ("COMPOUND-01", self._c01_genuine_engagement),
+            ("COMPOUND-02", self._c02_active_disengagement),
+            ("COMPOUND-03", self._c03_emotional_suppression),
+            ("COMPOUND-04", self._c04_decision_engagement),
+            ("COMPOUND-05", self._c05_cognitive_overload),
+            ("COMPOUND-06", self._c06_conflict_escalation),
+            ("COMPOUND-07", self._c07_verbal_nonverbal_discordance),
+            ("COMPOUND-08", self._c08_peak_performance),
+            ("COMPOUND-09", self._c09_rapport_building),
+            ("COMPOUND-10", self._c10_dominance_display),
+            ("COMPOUND-11", self._c11_submission_signal),
+            ("COMPOUND-12", self._c12_deception_cluster),
         ]
 
         results: list[dict] = []
-        for fn in patterns:
+        for gate_id, fn in patterns:
+            if profile is not None and profile.is_gated(gate_id):
+                continue
             result = fn(speaker_id, all_signals, window_start_ms, window_end_ms)
             if result:
                 results.append(result)
@@ -161,7 +174,8 @@ class CompoundPatternEngine:
             "eye_contact":    _sig(signals, "screen_contact", "sustained_eye_contact"),
             "head_nod":       _sig(signals, "head_nod"),
             "warm_tone": (
-                _sig(signals, "tone_classification", "confident")
+                _sig(signals, "tone_classification", "warm")       # the label VOICE-TONE emits
+                or _sig(signals, "tone_classification", "confident")
                 or _sig(signals, "tone_classification", "enthusiastic")
                 or _sig(signals, "tone_classification", "excited")
             ),

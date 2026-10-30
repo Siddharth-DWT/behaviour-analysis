@@ -315,9 +315,9 @@ async def analyse_transcript(request: AnalysisRequest):
 
 def _build_summary(signals: list[dict], features_list: list[dict], speakers: list[str], profile=None) -> dict:
     """Build a human-readable summary from all signals."""
-    # Resolve content-type-aware signal type names
-    buy_type = profile.rename_signal("buying_signal") if profile else "buying_signal"
-    obj_type  = profile.rename_signal("objection_signal") if profile else "objection_signal"
+    # Signals are canonical here (renames are applied only when persisting).
+    buy_type = "buying_signal"
+    obj_type  = "objection_signal"
 
     summary = {
         "total_signals": len(signals),

@@ -380,6 +380,9 @@ class ConversationFeatureExtractor:
 
         return {
             "total_duration_ms": total_duration_ms,
+            # Absolute session bounds — signals are stamped with these, not [0, duration]
+            "start_ms": segs[0]["start_ms"],
+            "end_ms": segs[-1]["end_ms"],
             "total_silence_ms": total_silence_ms,
             "silence_pct": round(silence_pct, 2),
             "speaker_count": len(speakers),

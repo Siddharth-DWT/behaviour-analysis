@@ -282,10 +282,10 @@ class LanguageRuleEngine:
             conf = confidence
             if profile:
                 conf = profile.apply_confidence(rule_id, conf)
-            renamed_type = profile.rename_signal(signal_type) if profile else signal_type
-            renamed_text = profile.rename_signal(value_text) if profile else value_text
+            # Canonical names — fusion/compound rules match buying_signal,
+            # objection_signal, … Renames happen at the output boundary.
             signals.append(_make_signal(
-                speaker_id, renamed_type, value, renamed_text, conf,
+                speaker_id, signal_type, value, value_text, conf,
                 start_ms, end_ms, metadata,
             ))
 

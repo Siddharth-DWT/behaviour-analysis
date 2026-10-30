@@ -2,17 +2,8 @@
 Batch C — voice agent correctness.
 """
 import copy
-import importlib.util
-import sys
-import types
 
 import numpy as np
-
-# The functions under test don't call librosa / soundfile; stub them where the
-# audio stack isn't installed (it is inside the backend container).
-for _mod in ("librosa", "soundfile"):
-    if importlib.util.find_spec(_mod) is None:
-        sys.modules[_mod] = types.ModuleType(_mod)
 
 from services.voiceAgent.feature_extractor import VoiceFeatureExtractor  # noqa: E402
 from services.voiceAgent.rules import VoiceRuleEngine

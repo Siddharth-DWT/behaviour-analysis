@@ -9,9 +9,9 @@ the full-session span. Here the rules run over 10 s windows stepped by 5 s, and
 consecutive windows that fire the same signal_type are merged into one signal
 spanning the run, so the output is time-local and not duplicated per window.
 
-DSA: each agent's signals are sorted by start once (O(n log n)); a window's
-candidates are found with two bisects — starts in [w0 - max_duration, w1) — then
-filtered by end > w0, so a window touches only signals that can overlap it.
+DSA: each stream is sorted by start once (O(n log n)); a window's candidates are
+found with two bisects — starts in [w0 - max_duration, w1) — then filtered by
+end > w0, so a window touches only signals that can overlap it.
 """
 from __future__ import annotations
 
@@ -48,9 +48,13 @@ class _IntervalIndex:
 
 class SlidingWindowEvaluator:
     """
-    Runs `evaluate(voice, language, video, w0, w1) -> list[signal]` over sliding
-    windows and merges consecutive same-type firings. `evaluate` must stamp the
-    window bounds it is given onto the signals it returns.
+    Runs `evaluate(window_streams, w0, w1) -> list[signal]` over sliding windows
+    and merges consecutive same-type firings. `window_streams` maps each stream
+    name to its signals overlapping [w0, w1). `evaluate` must stamp the window
+    bounds it is given onto the signals it returns.
+
+    A window is evaluated only when one of the `trigger` streams has a signal in
+    it (pairwise rules need audio-side input; video-only people pass "video").
     """
 
     def __init__(self, window_ms: int = WINDOW_MS, hop_ms: int = HOP_MS) -> None:
@@ -59,16 +63,14 @@ class SlidingWindowEvaluator:
 
     def run(
         self,
-        evaluate: Callable[[list[dict], list[dict], list[dict], int, int], list[dict]],
-        voice: list[dict],
-        language: list[dict],
-        video: list[dict],
-        require_audio: bool = True,
+        evaluate: Callable[[dict[str, list[dict]], int, int], list[dict]],
+        streams: dict[str, list[dict]],
+        trigger: tuple[str, ...] = ("voice", "language"),
     ) -> list[dict]:
-        everything = voice + language + video
+        everything = [s for sigs in streams.values() for s in sigs]
         if not everything:
             return []
-        idx_voice, idx_lang, idx_video = _IntervalIndex(voice), _IntervalIndex(language), _IntervalIndex(video)
+        indexes = {name: _IntervalIndex(sigs) for name, sigs in streams.items()}
         span_start = min(_to_int(s.get("window_start_ms")) for s in everything)
         span_end = max(_to_int(s.get("window_end_ms")) for s in everything)
 
@@ -79,10 +81,9 @@ class SlidingWindowEvaluator:
         w0 = (span_start // self._hop_ms) * self._hop_ms
         while w0 < max(span_end, span_start + 1):
             w1 = w0 + self._window_ms
-            v, l, vid = idx_voice.overlapping(w0, w1), idx_lang.overlapping(w0, w1), idx_video.overlapping(w0, w1)
-            has_input = (v or l) if require_audio else (v or l or vid)
-            if has_input:
-                for sig in evaluate(v, l, vid, w0, w1):
+            window = {name: idx.overlapping(w0, w1) for name, idx in indexes.items()}
+            if any(window.get(name) for name in trigger):
+                for sig in evaluate(window, w0, w1):
                     st = sig.get("signal_type", "")
                     run = open_runs.get(st)
                     if run is not None and run[1] == w_idx - 1:
@@ -90,8 +91,7 @@ class SlidingWindowEvaluator:
                         prev["window_end_ms"] = max(_to_int(prev.get("window_end_ms")), _to_int(sig.get("window_end_ms")))
                         if (sig.get("confidence") or 0) > (prev.get("confidence") or 0):
                             # Keep the strongest window's evidence, but the run's span.
-                            start = prev["window_start_ms"]
-                            merged[run[0]] = {**sig, "window_start_ms": start,
+                            merged[run[0]] = {**sig, "window_start_ms": prev["window_start_ms"],
                                               "window_end_ms": prev["window_end_ms"]}
                         open_runs[st] = (run[0], w_idx)
                     else:
@@ -110,19 +110,24 @@ def run_pairwise(
     video: list[dict],
     content_type: str,
     profile: Optional[object],
-    require_audio: bool = True,
+    conversation: Optional[list[dict]] = None,
+    video_only: bool = False,
 ) -> list[dict]:
-    """Convenience wrapper binding FusionRuleEngine.evaluate to the evaluator."""
-    def _evaluate(v, l, vid, w0, w1):
+    """Bind FusionRuleEngine.evaluate to the evaluator for one speaker."""
+    def _evaluate(win: dict[str, list[dict]], w0: int, w1: int) -> list[dict]:
         return rule_engine.evaluate(
             speaker_id=speaker_id,
-            voice_signals=v,
-            language_signals=l,
-            video_signals=vid,
+            voice_signals=win["voice"],
+            language_signals=win["language"],
+            video_signals=win["video"],
+            conversation_signals=win["conversation"],
             window_start_ms=w0,
             window_end_ms=w1,
             content_type=content_type,
             profile=profile,
         )
 
-    return SlidingWindowEvaluator().run(_evaluate, voice, language, video, require_audio=require_audio)
+    streams = {"voice": voice, "language": language, "video": video, "conversation": conversation or []}
+    return SlidingWindowEvaluator().run(
+        _evaluate, streams, trigger=("video",) if video_only else ("voice", "language"),
+    )

@@ -4,8 +4,9 @@ NEXUS Voice Agent - Rule Engine
 Implements 14 core rules from the NEXUS Rule Engine specification.
 
 Each rule takes raw features + speaker baseline and produces Signal objects.
-Thresholds are loaded from the rule_config database table (configurable).
-For now, defaults are hardcoded matching the Rule Engine document.
+Thresholds are hardcoded defaults matching the Rule Engine document, adjusted
+per content type by ContentTypeProfile. The rule_config table exists but is
+NOT read yet (no DB-driven threshold loader is implemented).
 
 Rules implemented:
   VOICE-STRESS-01: Composite vocal stress score
@@ -109,16 +110,16 @@ class VoiceRuleEngine:
         def _add(rule_id: str, signal_type: str, value, value_text: str,
                  confidence: float, metadata: dict = None,
                  start_ms: Optional[int] = None, end_ms: Optional[int] = None):
-            """Helper: apply profile gating, confidence multiplier, and renaming.
+            """Helper: apply profile gating and confidence multiplier.
             start_ms/end_ms override the window bounds for point events."""
             if profile and profile.is_gated(rule_id):
                 return
             conf = confidence
             if profile:
                 conf = profile.apply_confidence(rule_id, conf)
-            renamed = profile.rename_signal(value_text) if profile else value_text
+            # Canonical label; display renames happen at the output boundary.
             signals.append(_make_signal(
-                speaker_id, signal_type, value, renamed, conf,
+                speaker_id, signal_type, value, value_text, conf,
                 window_start if start_ms is None else start_ms,
                 window_end if end_ms is None else end_ms,
                 metadata or {},
@@ -1264,6 +1265,7 @@ class VoiceRuleEngine:
     def _emit_talk_time_signals(
         features_by_speaker: dict[str, list[dict]],
         duration_sec: float,
+        profile=None,
     ) -> list[dict]:
         """
         Compute per-speaker talk time ratios and flag imbalances.
@@ -1271,12 +1273,21 @@ class VoiceRuleEngine:
         Args:
             features_by_speaker: {speaker_id: [feature_dicts]}
             duration_sec: Total session duration in seconds
+            profile: ContentTypeProfile — VOICE-TALK-01 significant_pct sets the
+                     2-speaker imbalance threshold (default 70%; e.g. internal 50,
+                     interview 70); gating honoured.
 
         Returns:
             List of Signal dicts for talk time imbalances.
         """
         if not features_by_speaker or duration_sec <= 0:
             return []
+        if profile is not None and profile.is_gated("VOICE-TALK-01"):
+            return []
+        significant = (
+            profile.get_threshold("VOICE-TALK-01", "significant_pct", 70.0) / 100.0
+            if profile is not None else 0.70
+        )
 
         # Compute total speaking time per speaker
         speaker_times = {}
@@ -1298,10 +1309,10 @@ class VoiceRuleEngine:
             value_text = None
             confidence = 0.0
 
-            if n_speakers == 2 and talk_pct > 0.70:
+            if n_speakers == 2 and talk_pct > significant:
                 # 2-speaker case: significant imbalance
                 value_text = "talk_imbalance_significant"
-                confidence = min((talk_pct - 0.70) / 0.20 * 0.50 + 0.40, 0.65)
+                confidence = min((talk_pct - significant) / 0.20 * 0.50 + 0.40, 0.65)
             elif n_speakers > 2:
                 if talk_pct > 2.0 * expected_pct:
                     # Dominant talker (more than 2x expected share)

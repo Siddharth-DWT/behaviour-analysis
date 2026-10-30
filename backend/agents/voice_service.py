@@ -430,7 +430,9 @@ class VoiceAgentService(BaseAgentService):
                 )
                 all_signals.extend(sigs)
 
-        talk_time_signals = VoiceRuleEngine._emit_talk_time_signals(features_by_speaker, duration_sec)
+        talk_time_signals = VoiceRuleEngine._emit_talk_time_signals(
+            features_by_speaker, duration_sec, profile=_profile,
+        )
         all_signals.extend(talk_time_signals)
 
         # ── Step 4b: Interrogation-specific voice adjustments ─────────────────
@@ -443,12 +445,20 @@ class VoiceAgentService(BaseAgentService):
                     audio_path=str(file_path),
                     session_id=session_id,
                 )
-                delay_signals = ivr.derive_evidence_response_delays(
-                    voice_signals=all_signals,
-                    diar_segments=transcript["segments"],
-                    session_id=session_id,
-                )
-                all_signals.extend(delay_signals)
+                # INTERROG-VOICE-02/03/04 — all read the same (signals, segments);
+                # computed from the pre-extension list so none sees another's output.
+                derived: list[dict] = []
+                for derive in (
+                    ivr.derive_evidence_response_delays,
+                    ivr.vocal_hesitation_cluster,
+                    ivr.speech_rate_change,
+                ):
+                    derived.extend(derive(
+                        voice_signals=all_signals,
+                        diar_segments=transcript["segments"],
+                        session_id=session_id,
+                    ))
+                all_signals.extend(derived)
             except Exception as exc:
                 logger.warning("[%s] Interrogation voice rules failed (non-fatal): %s", session_id, exc)
 

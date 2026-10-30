@@ -597,7 +597,7 @@ class SignalGraph:
             "objection_signal": "Objection",
             "power_language_score": f"Power {int((value or 0) * 100)}%",
             "intent_classification": f"Intent: {value_text}",
-            "credibility_assessment": f"Credibility: {value_text}",
+            "stress_sentiment_incongruence": f"Credibility: {value_text}",
             "verbal_incongruence": f"Incongruence: {value_text}",
             "urgency_authenticity": f"Urgency: {value_text}",
             # Voice Agent new rules

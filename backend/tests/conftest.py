@@ -9,6 +9,16 @@ import pytest
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
+# The audio stack (librosa, soundfile) is installed in the backend container but
+# not necessarily on a dev machine; the functions the unit tests exercise don't
+# call it, so stub the modules when they're absent so imports succeed.
+import importlib.util  # noqa: E402
+import types  # noqa: E402
+
+for _mod in ("librosa", "soundfile"):
+    if _mod not in sys.modules and importlib.util.find_spec(_mod) is None:
+        sys.modules[_mod] = types.ModuleType(_mod)
+
 from shared.models.signals import SpeakerBaseline
 
 

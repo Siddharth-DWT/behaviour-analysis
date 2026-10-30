@@ -304,13 +304,13 @@ def compute_unified_state(
     # ── Authenticity: reduced by fusion credibility flags ──
     credibility_signals = [
         s for s in fusion_signals
-        if s.get("signal_type") == "credibility_assessment"
+        if s.get("signal_type") == "stress_sentiment_incongruence"   # FUSION-02
     ]
     if credibility_signals:
         # Lower credibility → lower authenticity
         cred_values = [_to_float(s.get("value", 1.0)) for s in credibility_signals[-3:]]
         avg_cred = sum(cred_values) / len(cred_values)
-        # credibility_assessment value is 0-1 where lower = less credible
+        # FUSION-02 value is a 0-1 credibility score where lower = less credible
         state.authenticity_score = round(min(avg_cred, 0.85), 3)
 
     # ── Dominant emotion from sentiment ──

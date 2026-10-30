@@ -1335,7 +1335,7 @@ def _fallback_narrative(
                 f"Extended processing delay at {s.get('window_start_ms', 0) // 1000}s "
                 "following evidence presentation"
             )
-        elif sig_type == "credibility_assessment" and s.get("value_text") == "credibility_concern":
+        elif sig_type == "stress_sentiment_incongruence" and s.get("value_text") == "credibility_concern":
             cross_modal.append(
                 "Detected content-voice incongruence: positive words paired with elevated stress"
             )

@@ -50,6 +50,13 @@ class ContentTypeConfig(BaseModel):
 # CONTENT TYPE CONFIGURATIONS
 # ═══════════════════════════════════════════════════════════════
 
+# signal_renames hold display names only, applied once at the output boundary
+# (rename_output). Keys must be names a producer actually emits; entries for
+# never-emitted names (purchase_intent_validation, decision_readiness,
+# objection_formation, buying_decision_sequence, credibility_assessment, …) and
+# for types whose rename never took effect (conflict_score, rapport_indicator,
+# tension_cluster, momentum_shift) were removed — activating the latter would
+# rename signals the dashboard and /video-signals filter by canonical name.
 PROFILES: dict[str, ContentTypeConfig] = {
     "sales_call": ContentTypeConfig(
         label="Sales Call",
@@ -84,10 +91,6 @@ PROFILES: dict[str, ContentTypeConfig] = {
             "buying_signal":              "engagement_signal",       # LANG-BUY-01
             "objection_signal":           "concern",                 # LANG-OBJ-01
             "persuasion_technique":       "influence_tactic",        # LANG-PERS-01
-            "purchase_intent_validation": "engagement_verification", # FUSION-05 (Phase 2)
-            "decision_readiness":         "commitment_signals",      # COMPOUND-04 (Phase 3)
-            "objection_formation":        "concern_formation",       # TEMPORAL-04 (Phase 3)
-            "buying_decision_sequence":   "commitment_sequence",     # TEMPORAL-06 (Phase 3)
             "normal": "deliberative",
         },
     ),
@@ -104,8 +107,9 @@ PROFILES: dict[str, ContentTypeConfig] = {
             "LANG-BUY-01": RuleProfile(gated=True),
             # Matrix: GATE — urgency/persuasion detection irrelevant (no persuasion context)
             "FUSION-13": RuleProfile(gated=True),
-            # Matrix: GATE — no buying/decision progression in peer meetings
-            "TEMPORAL-06": RuleProfile(gated=True),
+            # (No TEMPORAL-06 gate: the "buying decision sequence" pattern it meant is
+            # not implemented, and T-06 is fatigue_detection — gating it would
+            # wrongly suppress fatigue. Same for podcast and interrogation_video.)
             # Matrix: ADAPT — noticeable threshold +0.5% (Bortfeld 2001: informal speech, 82% more fillers)
             "VOICE-FILLER-02": RuleProfile(thresholds={"noticeable_pct": 3.0}),
             # Matrix: ADAPT — >50% any peer = significant in flat-hierarchy meetings
@@ -120,8 +124,6 @@ PROFILES: dict[str, ContentTypeConfig] = {
             "objection_signal":           "disagreement",            # LANG-OBJ-01
             "persuasion_technique":       "influence_attempt",       # LANG-PERS-01 (Cortina: boundary-setting)
             "stonewalling":               "disengagement",           # LANG-NEG-01 (Cortina: may be adaptive)
-            "decision_readiness":         "consensus_signals",       # COMPOUND-04 (Phase 3)
-            "objection_formation":        "disagreement_formation",  # TEMPORAL-04 (Phase 3)
             "normal": "deliberative",
         },
     ),
@@ -159,10 +161,6 @@ PROFILES: dict[str, ContentTypeConfig] = {
             "persuasion_technique":       "impression_management",   # LANG-PERS-01
             "stonewalling":               "disengagement",           # LANG-NEG-01 (legitimate in interview)
             "defensiveness":              "resistance",              # LANG-NEG-01
-            "purchase_intent_validation": "interest_verification",   # FUSION-05 (Phase 2)
-            "decision_readiness":         "decision_signals",        # COMPOUND-04 (Phase 3)
-            "objection_formation":        "hesitation_formation",    # TEMPORAL-04 (Phase 3)
-            "buying_decision_sequence":   "decision_sequence",       # TEMPORAL-06 (Phase 3)
             "aggressive":                 "assertive",
             "cold":                       "low_energy",
             "normal":                     "deliberative",
@@ -195,7 +193,6 @@ PROFILES: dict[str, ContentTypeConfig] = {
             "FUSION-13":      RuleProfile(gated=True),
             "FUSION-GRAPH-03": RuleProfile(gated=True),
             "CONVO-CONF-01":  RuleProfile(gated=True),
-            "TEMPORAL-06":    RuleProfile(gated=True),   # Matrix: GATE — no buying/decision progression
             # Matrix: ADAPT — podcast speech has more filler (informal context)
             "VOICE-FILLER-01": RuleProfile(thresholds={"spike_delta": 0.30}),
             # Matrix: ADAPT — 400ms overlap threshold (podcast crosstalk is style, not interruption)
@@ -242,7 +239,6 @@ PROFILES: dict[str, ContentTypeConfig] = {
             "LANG-BUY-01":     RuleProfile(gated=True),   # buying signals irrelevant
             "LANG-PERS-01":    RuleProfile(gated=True),   # sales persuasion ≠ interrogation tactics
             "LANG-NEG-01":     RuleProfile(gated=True),   # Gottman Four Horsemen (relationship model)
-            "TEMPORAL-06":     RuleProfile(gated=True),   # buying decision sequence
             "FUSION-13":       RuleProfile(gated=True),   # urgency/persuasion authenticity
             "FUSION-05":       RuleProfile(gated=True),   # purchase intent validation
             # ── GATED: produces false positives / uninformative in interrogation ─
@@ -286,19 +282,10 @@ PROFILES: dict[str, ContentTypeConfig] = {
             "objection_signal":           "denial",
             "buying_signal":              "cooperation_signal",
             "persuasion_technique":       "interrogation_tactic",
-            "conflict_score":             "confrontation_level",
-            "rapport_indicator":          "cooperation_level",
-            "tension_cluster":            "high_stress_event",
             "verbal_incongruence":        "statement_inconsistency",
-            "credibility_assessment":     "statement_credibility",
-            "momentum_shift":             "interrogation_phase_shift",
             "stonewalling":               "non_cooperation",
-            "disagreement":               "denial_response",
             "aggressive":                 "confrontational",
             "normal":                     "baseline_response",
-            "buying_decision_sequence":   "cooperation_sequence",
-            "decision_readiness":         "confession_readiness",
-            "objection_formation":        "denial_formation",
         },
         interpretations={
             "vocal_stress_score":   "Ubiquitous in interrogation for guilty and innocent alike. Diagnostic only as deviation from that individual's neutral-phase baseline.",
@@ -351,6 +338,31 @@ class ContentTypeProfile:
     def rename_signal(self, signal_type: str) -> str:
         """Rename a signal type for the current content type, or return original."""
         return self._config.signal_renames.get(signal_type, signal_type)
+
+    # Which fields each agent's output renames — exactly what the producers used
+    # to rename in place, so stored/displayed names are unchanged.
+    _OUTPUT_RENAME_FIELDS: dict[str, tuple[str, ...]] = {
+        "voice":        ("value_text",),
+        "language":     ("signal_type", "value_text"),
+        "conversation": ("value_text",),
+        "fusion":       ("signal_type",),
+    }
+
+    def rename_output(self, signal: dict, agent: Optional[str] = None) -> dict:
+        """
+        Return a COPY of `signal` with content-type display names applied.
+
+        Rules and fusion consume canonical names (buying_signal, objection_signal,
+        aggressive, …); renaming happens once, here, at the output boundary
+        (DB persistence, alerts, narrative report). The input dict is never
+        mutated, so in-memory canonical signals stay canonical.
+        """
+        fields = self._OUTPUT_RENAME_FIELDS.get(agent or signal.get("agent", ""), ())
+        out = dict(signal)
+        for f in fields:
+            if out.get(f):
+                out[f] = self.rename_signal(out[f])
+        return out
 
     def get_intent_categories(self) -> list[str]:
         """Get intent classification categories for the current content type."""

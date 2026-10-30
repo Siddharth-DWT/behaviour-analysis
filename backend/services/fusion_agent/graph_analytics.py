@@ -40,7 +40,7 @@ class GraphAnalytics:
         """Group negative signals into 10s buckets; 3+ signals = tension cluster."""
         negative_types = {
             "vocal_stress_score", "objection_signal", "filler_detection",
-            "credibility_assessment", "verbal_incongruence",
+            "stress_sentiment_incongruence", "verbal_incongruence",
         }
         is_meeting = content_type in ("internal", "meeting", "interview")
         negative_nodes = []
@@ -61,7 +61,7 @@ class GraphAnalytics:
                     negative_nodes.append(n)
                 elif sig == "filler_detection" and n.get("value_text") == "filler_spike":
                     negative_nodes.append(n)
-                elif sig in ("credibility_assessment", "verbal_incongruence"):
+                elif sig in ("stress_sentiment_incongruence", "verbal_incongruence"):
                     negative_nodes.append(n)
                 # Skip low stress, energy, buying signals etc. for meetings
             else:

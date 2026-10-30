@@ -35,12 +35,12 @@ def test_pattern_early_in_long_session_is_found_and_time_local():
 def test_consecutive_windows_merge_with_max_confidence():
     calls = iter([0.4, 0.9, 0.5])
 
-    def evaluate(v, l, vid, w0, w1):
+    def evaluate(win, w0, w1):
         return [{"signal_type": "x", "confidence": next(calls, 0.1),
                  "window_start_ms": w0, "window_end_ms": w1}]
 
     voice = [_sig("voice", "a", "", 0, 19_000)]
-    out = SlidingWindowEvaluator().run(evaluate, voice, [], [])
+    out = SlidingWindowEvaluator().run(evaluate, {"voice": voice, "language": [], "video": []})
     assert len(out) == 1
     assert out[0]["confidence"] == 0.9
     assert out[0]["window_start_ms"] == 0 and out[0]["window_end_ms"] >= 19_000
@@ -49,14 +49,14 @@ def test_consecutive_windows_merge_with_max_confidence():
 def test_windows_without_audio_are_skipped_unless_video_only():
     seen = []
 
-    def evaluate(v, l, vid, w0, w1):
+    def evaluate(win, w0, w1):
         seen.append(w0)
         return []
 
-    video = [_sig("video", "body_lean", "forward_lean", 0)]
-    SlidingWindowEvaluator().run(evaluate, [], [], video)
+    streams = {"voice": [], "language": [], "video": [_sig("video", "body_lean", "forward_lean", 0)]}
+    SlidingWindowEvaluator().run(evaluate, streams)
     assert seen == []
-    SlidingWindowEvaluator().run(evaluate, [], [], video, require_audio=False)
+    SlidingWindowEvaluator().run(evaluate, streams, trigger=("video",))
     assert seen
 
 

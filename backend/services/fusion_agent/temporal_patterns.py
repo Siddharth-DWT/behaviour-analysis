@@ -109,7 +109,9 @@ class TemporalPatternEngine:
         all_signals: list[dict],
         session_start_ms: int,
         session_end_ms: int,
+        profile=None,
     ) -> list[dict]:
+        """profile: ContentTypeProfile — pattern T-NN is skipped when it gates TEMPORAL-NN."""
         if session_end_ms - session_start_ms < 60_000:
             return []  # need at least 60s for temporal patterns
 
@@ -134,18 +136,20 @@ class TemporalPatternEngine:
         se = speaker_end
 
         patterns = [
-            self._t01_stress_trajectory,
-            self._t02_engagement_decay,
-            self._t03_rapport_evolution,
-            self._t04_behavioral_shift,
-            self._t05_adaptation_pattern,
-            self._t06_fatigue_detection,
-            self._t07_recovery_pattern,
-            self._t08_escalation_ladder,
+            ("TEMPORAL-01", self._t01_stress_trajectory),
+            ("TEMPORAL-02", self._t02_engagement_decay),
+            ("TEMPORAL-03", self._t03_rapport_evolution),
+            ("TEMPORAL-04", self._t04_behavioral_shift),
+            ("TEMPORAL-05", self._t05_adaptation_pattern),
+            ("TEMPORAL-06", self._t06_fatigue_detection),
+            ("TEMPORAL-07", self._t07_recovery_pattern),
+            ("TEMPORAL-08", self._t08_escalation_ladder),
         ]
 
         results: list[dict] = []
-        for fn in patterns:
+        for gate_id, fn in patterns:
+            if profile is not None and profile.is_gated(gate_id):
+                continue
             result = fn(speaker_id, all_signals, ss, se)
             if result:
                 results.append(result)
