@@ -49,7 +49,7 @@ from shared.redis_layer import (
 from .feature_extractor import (
     VideoFeatureExtractor, SpeakerFaceMapper, WindowFeatures,
     FaceEmbeddingExtractor, LightASDClassifier,
-    MeetingTypeProbe, MeetingProfile,
+    MeetingTypeProbe, MeetingProfile, VIDEO_LINK_SKIPPED_LAYOUTS,
 )
 from .calibration import VideoCalibrationModule, FacialBaseline, BodyBaseline, GazeBaseline
 from .facial_rules import FacialRuleEngine
@@ -514,10 +514,31 @@ class VideoPipeline:
                 len(set(_old_to_new_idx.values())),
             )
 
+        # ── Speaker-link mode per layout ──────────────────────────────────────
+        # Interrogation and position-indexed (grid) sessions skip voice↔face
+        # linking unless VIDEO_LINK_SKIPPED_LAYOUTS is on: interrogation then links
+        # via ASD (a fixed camera hurts jawOpen lip-sync, not ASD); grid links via
+        # platform-border active-tile tags only.
+        _link_grid = _use_position_index and VIDEO_LINK_SKIPPED_LAYOUTS
+        _skip_link = (
+            (_is_interrogation and not VIDEO_LINK_SKIPPED_LAYOUTS)
+            or (_use_position_index and not _link_grid)
+        )
+        if _link_grid and _old_to_new_idx:
+            # Tags are keyed by pre-re-index track ids; keep one tag per tile.
+            remapped: dict[int, str] = {}
+            for old_tid, spk in sorted(
+                active_tile_tags.items(), key=lambda kv: -_track_window_counts.get(kv[0], 0),
+            ):
+                new_tid = _old_to_new_idx.get(old_tid)
+                if new_tid is not None and new_tid not in remapped:
+                    remapped[new_tid] = spk
+            active_tile_tags = remapped
+
         # ── Inject active-tile tags into mapper ───────────────────────────────
-        # Skipped for interrogation and position-indexed sessions — neither uses
-        # speaker-face linking (identity comes from pose label or tile position).
-        if not _is_interrogation and not _use_position_index:
+        # Skipped when speaker-face linking is skipped (identity comes from pose
+        # label or tile position).
+        if not _skip_link:
             self._mapper.set_active_tile_tags(active_tile_tags)
             if active_tile_tags:
                 logger.info(
@@ -531,11 +552,12 @@ class VideoPipeline:
                 )
 
         # ── Step 1b: ASD active speaker scoring (optional) ───────────────────
-        # Skipped for interrogation and position-indexed sessions — neither performs
-        # speaker-face linking. For other sessions: replaces MediaPipe jawOpen lip-sync
-        # correlation with LR-ASD (94.45% mAP, IJCV 2025) or Light-ASD (94.1%, CVPR 2023) fallback.
+        # Skipped when linking is skipped, and for grid (tag-only linking; ASD crops
+        # are keyed by pre-re-index track ids). Otherwise replaces MediaPipe jawOpen
+        # lip-sync correlation with LR-ASD (94.45% mAP, IJCV 2025) or Light-ASD
+        # (94.1%, CVPR 2023) fallback.
         asd_scores: dict | None = None
-        if not _is_interrogation and not _use_position_index:
+        if not _skip_link and not _use_position_index:
             _asd = LightASDClassifier.get_instance(
                 model_dir=os.path.join(os.path.dirname(__file__), "..", "..", "models")
             )
@@ -576,14 +598,19 @@ class VideoPipeline:
                         pass
 
         # ── Step 2: Map windows → speakers ────────────────────────────────────
-        # Interrogation: single-camera angle makes lip-sync unreliable.
+        # Interrogation: single-camera angle makes lip-sync unreliable — link only
+        # from ASD, never fall back to jawOpen / time-overlap.
         # Position-indexed sessions: tile position already defines identity —
         # silence baseline is contaminated by listener reactions in multi-face layouts.
-        # Both skip speaker-face linking; Face_N labels carry signals directly.
+        # When linking is skipped, Face_N labels carry signals directly.
+        if _is_interrogation and not _skip_link and not asd_scores:
+            logger.info("[%s] Interrogation link requested but ASD produced no scores — skipping", session_id)
+            _skip_link = True
         windows_by_speaker, lip_sync_scores, face_to_speaker = self._mapper.assign(
             windows, diar_segments, lip_activity_map,
             asd_scores=asd_scores,
-            skip_speaker_link=_is_interrogation or _use_position_index,
+            skip_speaker_link=_skip_link,
+            tags_only=_link_grid,
         )
         # ── Step 2b: Remove static faces (photos/graphics on screen) ─────────
         # Skipped for room profiles — no screen share possible in physical rooms.

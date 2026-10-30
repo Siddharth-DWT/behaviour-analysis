@@ -67,6 +67,10 @@ _FACE_TIER_PIXELS: dict[str, dict[str, int]] = {
     "POOR":     {"min_track_px": 175, "arcface_px": 110, "asd_px": 48, "merge_guard_px": 50},
 }
 
+# Voice↔face linking for layouts that skip it today (interrogation: ASD-based;
+# grid: platform border tags). Off by default until validated on real sessions.
+VIDEO_LINK_SKIPPED_LAYOUTS: bool = os.getenv("VIDEO_LINK_SKIPPED_LAYOUTS", "0") == "1"
+
 # face_index for frames whose face is not tracked by CentroidTracker (below the
 # area gate) or that contain no face at all. Every per-face consumer skips it.
 UNTRACKED_FACE_INDEX: int = -1
@@ -3949,7 +3953,11 @@ class VideoFeatureExtractor:
         # the frame loop for faces that dominate screen space (pinned/spotlight tiles).
         # A second rebuild pass after TrackletSplitter rewrites face_index produces the
         # final mapping injected into SpeakerFaceMapper.
-        _active_tile_enabled = getattr(self, "_profile_active_tile_enabled", True)
+        # Grid profiles disable the tagger; VIDEO_LINK_SKIPPED_LAYOUTS keeps it on so
+        # platform border hits can link grid tiles to voices.
+        _active_tile_enabled = (
+            getattr(self, "_profile_active_tile_enabled", True) or VIDEO_LINK_SKIPPED_LAYOUTS
+        )
         active_tagger = ActiveTileTagger(
             diar_segments=diar_segments,
             min_face_area=ActiveTileTagger.ACTIVE_TILE_MIN_AREA,
@@ -3993,6 +4001,9 @@ class VideoFeatureExtractor:
         _last_asd_boxes: "list[tuple[tuple[int, int, int], int, int, int, int]]" = []
         # anchor position key → [(ts_ms, crop), ...] of intermediate crops
         _intermediate_crops: "dict[tuple[int, int, int], list[tuple[int, np.ndarray]]]" = defaultdict(list)
+        # ts_ms → (cx_1000, cy_1000) of the face the platform border marked active.
+        # Position, not track id, so it survives TrackletSplitter / ArcFace merge.
+        _border_hits: dict[int, tuple[int, int]] = {}
 
         try:
             while cap.isOpened():
@@ -4202,6 +4213,11 @@ class VideoFeatureExtractor:
                         )
                         if border_face_idx == UNTRACKED_FACE_INDEX:
                             border_face_idx = None
+                        if border_face_idx is not None:
+                            _bff = detected_ffs[border_box_idx]
+                            _border_hits[timestamp_ms] = (
+                                int(_bff.face_centre_x * 1000), int(_bff.face_centre_y * 1000),
+                            )
 
                         # Tag large-tile faces to diarization speakers in-loop.
                         # Uses pre-split face_index; rebuilt post-split after loop.
@@ -4623,8 +4639,19 @@ class VideoFeatureExtractor:
                     continue
                 dominant_at_ts[ts] = max(ff_list, key=lambda f: f.face_box_area).face_index
 
-            # Step 2: Tag only the dominant face at each timestamp.
+            # Step 2: Tag only the dominant face at each timestamp. With
+            # VIDEO_LINK_SKIPPED_LAYOUTS, a platform border hit (gallery layouts,
+            # where no tile dominates) tags the bordered face instead.
             for ff in frames:
+                if not ff.face_detected or ff.face_index == UNTRACKED_FACE_INDEX:
+                    continue
+                hit = _border_hits.get(ff.timestamp_ms) if VIDEO_LINK_SKIPPED_LAYOUTS else None
+                if hit is not None:
+                    if hit == (int(ff.face_centre_x * 1000), int(ff.face_centre_y * 1000)):
+                        spk = post_split_tagger.find_speaker_at(ff.timestamp_ms)
+                        if spk:
+                            post_split_tagger.record_tag(ff.face_index, ff.timestamp_ms, spk)
+                    continue
                 dom_idx = dominant_at_ts.get(ff.timestamp_ms)
                 if dom_idx is not None and ff.face_index == dom_idx:
                     spk = post_split_tagger.find_speaker_at(ff.timestamp_ms)
@@ -6274,6 +6301,7 @@ class SpeakerFaceMapper:
         lip_activity_map: Optional[dict[int, list[tuple[int, float]]]] = None,
         asd_scores: Optional[dict[int, list[tuple[int, float]]]] = None,
         skip_speaker_link: bool = False,
+        tags_only: bool = False,
     ) -> tuple[dict[str, list[WindowFeatures]], dict[str, float], dict[int, str]]:
         """
         Args:
@@ -6285,6 +6313,9 @@ class SpeakerFaceMapper:
             asd_scores:       {face_index: [(timestamp_ms, 0.0_or_1.0), ...]}
                               from LightASDClassifier.score().  When provided, used
                               in preference to lip_activity_map (more accurate).
+            tags_only:        Link faces from active-tile tags only (grid layouts, where
+                              every tile is visible at once and lip-sync / time-overlap
+                              evidence is contaminated by listeners).
 
         Returns:
             (windows_by_face, lip_sync_scores, face_to_speaker) where:
@@ -6330,10 +6361,17 @@ class SpeakerFaceMapper:
         # multiple speakers alternate, so it requires multi_speaker as well.
         # An empty dict means ASD ran and failed — fall through to lip-sync /
         # time-overlap instead of assigning every face from no data.
-        use_asd      = bool(asd_scores) and multi_face
-        use_lip_sync = not use_asd and lip_activity_map is not None and multi_face and multi_speaker
+        use_asd      = bool(asd_scores) and multi_face and not tags_only
+        use_lip_sync = (
+            not use_asd and not tags_only
+            and lip_activity_map is not None and multi_face and multi_speaker
+        )
 
-        if use_asd:
+        if tags_only:
+            face_to_speaker, assignment_scores = {}, {}
+            method = "active_tile"
+            confident_face_to_speaker: dict[int, str] = {}
+        elif use_asd:
             # Faces missing from asd_scores (tiny face_area < 0.001, no crops buffered)
             # fall back to lip-sync per-face rather than leaving them unscored.
             asd_missing = [fi for fi in face_indices if fi not in (asd_scores or {})]
@@ -6357,7 +6395,7 @@ class SpeakerFaceMapper:
                     len(asd_missing), asd_missing,
                 )
             method = "asd"
-            confident_face_to_speaker: dict[int, str] = {
+            confident_face_to_speaker = {
                 fi: spk
                 for fi, spk in face_to_speaker.items()
                 if spk.startswith("Speaker_")

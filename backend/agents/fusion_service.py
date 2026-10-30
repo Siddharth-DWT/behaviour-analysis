@@ -163,6 +163,15 @@ class FusionAgentService(BaseAgentService):
         rule_engine = self._rule_engine
         compound_engine = self._compound_engine
 
+        def _alerts_for(speaker_id: str, sigs: list[dict]) -> list[dict]:
+            return [
+                alert
+                for fs in sigs
+                if fs.get("confidence", 0) >= 0.50
+                for alert in [_create_alert(session_id, speaker_id, fs, content_type, _profile)]
+                if alert
+            ]
+
         async def _analyse_speaker(speaker_id: str) -> dict:
             speaker_voice = buffer.get_signals(
                 speaker_id, "voice",
@@ -180,7 +189,28 @@ class FusionAgentService(BaseAgentService):
             ) or [s for s in video_dicts if s.get("speaker_id") == speaker_id]
 
             if not speaker_voice and not speaker_language:
-                return {"signals": [], "state": None, "alerts": []}
+                if not speaker_video:
+                    return {"signals": [], "state": None, "alerts": []}
+                # Video-only person (a Face_N with no confident voice link): only
+                # the video-only pairwise rule (FUSION-06) can fire; compound
+                # patterns and the unified state need voice/language input.
+                v_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_video]
+                v_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_video]
+                video_only = rule_engine.evaluate(
+                    speaker_id=speaker_id,
+                    voice_signals=[],
+                    language_signals=[],
+                    video_signals=speaker_video,
+                    window_start_ms=min(v_starts),
+                    window_end_ms=max(v_ends),
+                    content_type=content_type,
+                    profile=_profile,
+                )
+                return {
+                    "signals": video_only,
+                    "state": None,
+                    "alerts": _alerts_for(speaker_id, video_only),
+                }
 
             all_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_voice + speaker_language + speaker_video]
             all_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_voice + speaker_language + speaker_video]
@@ -259,15 +289,11 @@ class FusionAgentService(BaseAgentService):
                 fusion_signals=fusion_signals,
             )
 
-            speaker_alerts = [
-                alert
-                for fs in fusion_signals
-                if fs.get("confidence", 0) >= 0.50
-                for alert in [_create_alert(session_id, speaker_id, fs, content_type, _profile)]
-                if alert
-            ]
-
-            return {"signals": fusion_signals, "state": state, "alerts": speaker_alerts}
+            return {
+                "signals": fusion_signals,
+                "state": state,
+                "alerts": _alerts_for(speaker_id, fusion_signals),
+            }
 
         speaker_results = await asyncio.gather(*[_analyse_speaker(sid) for sid in speakers])
         for result in speaker_results:

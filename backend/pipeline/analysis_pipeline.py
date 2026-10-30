@@ -602,8 +602,12 @@ class AnalysisPipeline:
             all_voice_side = [_to_fusion_input(s, "voice") for s in voice_signals]
             video_summary_for_fusion: Optional[dict] = None
             if video_signals:
-                all_voice_side += [_to_fusion_input(s, "video") for s in video_signals]
-                video_summary_for_fusion = _build_video_summary(video_signals)
+                # One person per session: a locked face's video signals join its
+                # Speaker_N bucket so cross-modal rules see voice + face together.
+                # Persisted video rows above stay Face_N (dashboard overlay keys).
+                fusion_video = _rekey_video_for_fusion(video_signals, locked_face_to_speaker)
+                all_voice_side += [_to_fusion_input(s, "video") for s in fusion_video]
+                video_summary_for_fusion = _build_video_summary(fusion_video)
 
             # Build confirmed speaker name map from registry for the narrative LLM
             speaker_names: dict[str, str] = {
@@ -1169,6 +1173,33 @@ def _build_session_face_locks(
         )
 
     return locked_f2s, locked_s2f
+
+
+def _rekey_video_for_fusion(
+    video_signals: list[dict],
+    locked_face_to_speaker: dict[str, str],
+) -> list[dict]:
+    """
+    Copy video signals for the fusion input, re-keying each locked Face_N signal to
+    its Speaker_N (original label kept in metadata.face_label). Unlocked faces stay
+    Face_N — they are video-only people. presence_detected is a display marker,
+    not behaviour, so it is not sent to fusion. Inputs are never mutated.
+    """
+    out: list[dict] = []
+    for s in video_signals:
+        if s.get("signal_type") == "presence_detected":
+            continue
+        face_label = s.get("speaker_id", "")
+        speaker_label = locked_face_to_speaker.get(face_label)
+        if speaker_label is None:
+            out.append(s)
+            continue
+        out.append({
+            **s,
+            "speaker_id": speaker_label,
+            "metadata": {**(s.get("metadata") or {}), "face_label": face_label},
+        })
+    return out
 
 
 def _build_video_summary(video_signals: list[dict]) -> dict:
