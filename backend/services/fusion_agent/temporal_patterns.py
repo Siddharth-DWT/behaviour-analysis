@@ -70,22 +70,24 @@ def _bucket_signals(
 
     result = [sum(b) / len(b) if b else float("nan") for b in buckets]
 
-    # Forward fill
-    last = 0.0
+    # Forward fill. Seeded with NaN (not 0.0): a 0.0 seed filled every leading
+    # empty bucket with 0, so the backward fill below never ran and a trend
+    # computed from those buckets started at an artificial zero.
+    last = float("nan")
     for i, v in enumerate(result):
         if not math.isnan(v):
             last = v
         else:
             result[i] = last
     # Backward fill for leading NaNs
-    last = 0.0
+    last = float("nan")
     for i in range(len(result) - 1, -1, -1):
         if not math.isnan(result[i]):
             last = result[i]
         else:
             result[i] = last
-
-    return result
+    # Only an all-empty series is still NaN here.
+    return [0.0 if math.isnan(v) else v for v in result]
 
 
 class TemporalPatternEngine:
@@ -594,7 +596,12 @@ class TemporalPatternEngine:
         phase2_end = ss + int(phase_ms * 2)
 
         _s1_types  = ("objection_signal", "objection_detected")
-        _s2_types  = ("vocal_stress_score", "interruption_event")
+        _s2_types  = ("interruption_event",)
+        # vocal_stress_score is emitted for EVERY voice window (calm ones too),
+        # so it only counts as conflict at an elevated score — in all phases.
+        # Counting every stress window in mid/late made any longer calm call
+        # trend "upward" and read as escalation.
+        _STRESS_MIN = 0.55
         _s3_tones  = ("confrontational", "contemptuous", "aggressive")
         _s3_faces  = ("angry", "contempt", "disgusted")
 
@@ -618,15 +625,17 @@ class TemporalPatternEngine:
         # Count conflict signals in each chronological phase
         early = (
             _count(ss,         phase1_end, _s1_types) +
-            _count(ss,         phase1_end, ("vocal_stress_score",), min_val=0.55)
+            _count(ss,         phase1_end, ("vocal_stress_score",), min_val=_STRESS_MIN)
         )
         mid = (
             _count(phase1_end, phase2_end, _s1_types) +
-            _count(phase1_end, phase2_end, _s2_types)
+            _count(phase1_end, phase2_end, _s2_types) +
+            _count(phase1_end, phase2_end, ("vocal_stress_score",), min_val=_STRESS_MIN)
         )
         late = (
             _count(phase2_end, se, _s1_types) +
             _count(phase2_end, se, _s2_types) +
+            _count(phase2_end, se, ("vocal_stress_score",), min_val=_STRESS_MIN) +
             _count(phase2_end, se, ("tone_classification",), vtexts=_s3_tones) +
             _count(phase2_end, se, ("facial_emotion",),      vtexts=_s3_faces)
         )
@@ -644,7 +653,10 @@ class TemporalPatternEngine:
             _count(ss, se, ("tone_classification",), vtexts=_s3_tones) +
             _count(ss, se, ("facial_emotion",),      vtexts=_s3_faces)
         )
-        stage2_total = _count(ss, se, _s2_types)
+        stage2_total = (
+            _count(ss, se, _s2_types)
+            + _count(ss, se, ("vocal_stress_score",), min_val=_STRESS_MIN)
+        )
 
         if stage3_total >= 2:
             stage_label, stage_num = "escalation_stage_3_hostile",   3

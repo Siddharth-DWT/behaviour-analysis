@@ -102,7 +102,8 @@ class FusionAgentService(BaseAgentService):
           5. Narrative report
           6. Publish to Redis Streams
         """
-        from services.fusion_agent.fusion_engine import SignalBuffer, compute_unified_state, WINDOW_SHORT_MS
+        from services.fusion_agent.fusion_engine import SignalBuffer, compute_unified_state
+        from services.fusion_agent.sliding_window import run_pairwise
         from services.fusion_agent.narrative import generate_session_narrative
         from services.fusion_agent.signal_graph import SignalGraph
         from services.fusion_agent.graph_analytics import GraphAnalytics
@@ -175,21 +176,17 @@ class FusionAgentService(BaseAgentService):
                     if alert
                 ]
 
-            async def _analyse_speaker(speaker_id: str) -> dict:
-                speaker_voice = buffer.get_signals(
-                    speaker_id, "voice",
-                    window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
-                ) or [s for s in pure_voice_dicts if s.get("speaker_id") == speaker_id]
+            # Group the session's signals per (speaker, agent) once — O(n).
+            by_speaker: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+            for agent_key, sigs in (("voice", pure_voice_dicts), ("language", language_dicts), ("video", video_dicts)):
+                for sig in sigs:
+                    by_speaker[sig.get("speaker_id", "")][agent_key].append(sig)
 
-                speaker_language = buffer.get_signals(
-                    speaker_id, "language",
-                    window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
-                ) or [s for s in language_dicts if s.get("speaker_id") == speaker_id]
-
-                speaker_video = buffer.get_signals(
-                    speaker_id, "video",
-                    window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
-                ) or [s for s in video_dicts if s.get("speaker_id") == speaker_id]
+            def _analyse_speaker(speaker_id: str) -> dict:
+                """CPU-bound; runs in a worker thread (engines are stateless)."""
+                speaker_voice = by_speaker[speaker_id]["voice"]
+                speaker_language = by_speaker[speaker_id]["language"]
+                speaker_video = by_speaker[speaker_id]["video"]
 
                 if not speaker_voice and not speaker_language:
                     if not speaker_video:
@@ -197,17 +194,9 @@ class FusionAgentService(BaseAgentService):
                     # Video-only person (a Face_N with no confident voice link): only
                     # the video-only pairwise rule (FUSION-06) can fire; compound
                     # patterns and the unified state need voice/language input.
-                    v_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_video]
-                    v_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_video]
-                    video_only = rule_engine.evaluate(
-                        speaker_id=speaker_id,
-                        voice_signals=[],
-                        language_signals=[],
-                        video_signals=speaker_video,
-                        window_start_ms=min(v_starts),
-                        window_end_ms=max(v_ends),
-                        content_type=content_type,
-                        profile=_profile,
+                    video_only = run_pairwise(
+                        rule_engine, speaker_id, [], [], speaker_video,
+                        content_type, _profile, require_audio=False,
                     )
                     return {
                         "signals": video_only,
@@ -215,20 +204,11 @@ class FusionAgentService(BaseAgentService):
                         "alerts": _alerts_for(speaker_id, video_only),
                     }
 
-                all_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_voice + speaker_language + speaker_video]
-                all_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_voice + speaker_language + speaker_video]
-                window_start = min(all_starts) if all_starts else 0
-                window_end   = max(all_ends)   if all_ends   else 0
-
-                fusion_signals = rule_engine.evaluate(
-                    speaker_id=speaker_id,
-                    voice_signals=speaker_voice,
-                    language_signals=speaker_language,
-                    video_signals=speaker_video,
-                    window_start_ms=window_start,
-                    window_end_ms=window_end,
-                    content_type=content_type,
-                    profile=_profile,
+                # Pairwise rules over sliding 10 s windows across the whole session
+                # (each signal stamped with its window; consecutive firings merged).
+                fusion_signals = run_pairwise(
+                    rule_engine, speaker_id, speaker_voice, speaker_language, speaker_video,
+                    content_type, _profile,
                 )
 
                 # Compound patterns — per-segment evaluation with ±5s signal window
@@ -298,7 +278,9 @@ class FusionAgentService(BaseAgentService):
                     "alerts": _alerts_for(speaker_id, fusion_signals),
                 }
 
-            speaker_results = await asyncio.gather(*[_analyse_speaker(sid) for sid in speakers])
+            speaker_results = await asyncio.gather(
+                *[asyncio.to_thread(_analyse_speaker, sid) for sid in speakers]
+            )
             for result in speaker_results:
                 all_fusion_signals.extend(result["signals"])
                 if result["state"] is not None:

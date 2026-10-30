@@ -298,6 +298,7 @@ class ConversationRuleEngine:
             per_speaker[s].get("talk_time_ms", 0) for s in speakers
         )
 
+        n_speakers = max(len(speakers), 1)
         for spk in speakers:
             data = per_speaker[spk]
 
@@ -326,11 +327,17 @@ class ConversationRuleEngine:
                 q_count / total_questions if total_questions > 0 else 0
             )
 
+            # Shares are fractions of the whole room (fair share = 1/n). Rescale
+            # so a fair share is 0.5 for any n — identical for two speakers, but
+            # four equal speakers no longer all score ~0.3 and read as "passive".
+            def _fair(share: float) -> float:
+                return min(share * n_speakers / 2.0, 1.0)
+
             dominance = (
-                0.5  * talk_pct_norm +
-                0.15 * interruption_ratio +
-                0.25 * monologue_ratio +
-                0.1  * (1.0 - question_ratio)
+                0.5  * _fair(talk_pct_norm) +
+                0.15 * _fair(interruption_ratio) +
+                0.25 * _fair(monologue_ratio) +
+                0.1  * (1.0 - _fair(question_ratio))
             )
             dominance = max(0.0, min(1.0, dominance))
 

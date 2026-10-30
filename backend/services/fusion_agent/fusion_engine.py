@@ -261,9 +261,10 @@ def compute_unified_state(
     if rate_signals:
         # Fast speech = more engaged, slow = less
         avg_rate = sum(_to_float(s.get("value", 0)) for s in rate_signals[-5:]) / len(rate_signals[-5:])
-        if avg_rate > 10:   # Speaking faster than baseline
+        # value = rate delta as a fraction of baseline (delta_pct / 100, ±1)
+        if avg_rate > 0.10:   # Speaking >10% faster than baseline
             engagement_factors.append(0.75)
-        elif avg_rate < -10:  # Speaking slower
+        elif avg_rate < -0.10:  # >10% slower
             engagement_factors.append(0.40)
         else:
             engagement_factors.append(0.55)
@@ -272,7 +273,7 @@ def compute_unified_state(
     filler_signals = [s for s in voice_signals if s.get("signal_type") == "filler_detection"]
     if filler_signals:
         avg_filler = sum(_to_float(s.get("value", 0)) for s in filler_signals[-5:]) / len(filler_signals[-5:])
-        if avg_filler > 3.0:  # High filler rate = processing
+        if avg_filler > 0.03:  # value = filler rate / 100 → >3 per 100 words = processing
             engagement_factors.append(0.60)
         else:
             engagement_factors.append(0.50)

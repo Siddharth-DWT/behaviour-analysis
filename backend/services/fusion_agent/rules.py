@@ -630,12 +630,13 @@ class FusionRuleEngine:
         raw_confidence = min(0.40 + abs(authenticity_score - 0.50) * 0.40, 0.60)
 
         # Rate magnitude boosts confidence
+        # value = delta_pct / 100 (clamped ±1), so 40% is 0.40
         rate_delta = abs(_to_float(latest_rate.get("value", 0)))
-        if rate_delta > 40.0:  # >40% rate change is very significant
+        if rate_delta > 0.40:  # >40% rate change is very significant
             raw_confidence = min(raw_confidence + 0.05, 0.60)
 
         evidence = {
-            "rate_delta_pct": round(rate_delta, 1),
+            "rate_delta_pct": round(rate_delta * 100, 1),
             "rate_sub_classification": sub_class,
             "tone": tone_text,
             "stress_level": round(latest_stress_val, 3),
@@ -682,7 +683,12 @@ class FusionRuleEngine:
             return None
 
         POSITIVE_TONES = {"confident", "enthusiastic", "warm", "positive"}
-        NEGATIVE_EMOTIONS = {"fear", "disgust", "contempt", "sadness", "anger"}
+        # facial_rules emits fearful / disgusted / sad / angry / contempt; the noun
+        # forms are kept for any other producer.
+        NEGATIVE_EMOTIONS = {
+            "fearful", "disgusted", "contempt", "sad", "angry",
+            "fear", "disgust", "sadness", "anger",
+        }
 
         best: dict | None = None
         best_score = 0.0

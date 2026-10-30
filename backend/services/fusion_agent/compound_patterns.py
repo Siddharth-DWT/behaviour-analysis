@@ -232,7 +232,9 @@ class CompoundPatternEngine:
                 _sig(signals, "tone_face_masking")
                 or _sig(signals, "stress_suppression")
             ),
-            "controlled_rate": _sig(signals, "speech_rate_anomaly"),
+            # Controlled = deliberately slowed speech; an elevated rate is the
+            # opposite of control, so any-direction rate change no longer counts.
+            "controlled_rate": _sig(signals, "speech_rate_anomaly", "rate_depressed"),
             "neutral_words":   _sig(signals, "sentiment_score"),
             "fillers":         _sig(signals, "filler_detection"),
         }
@@ -464,7 +466,8 @@ class CompoundPatternEngine:
         High talk time + interruptions + dominant tone + forward lean + direct gaze.
         """
         components = {
-            "dominant_speaker": _sig(signals, "dominance_score"),
+            # dominance_score is emitted for every speaker; only "dominant" fills this.
+            "dominant_speaker": _sig(signals, "dominance_score", "dominant"),
             "interruption": (
                 _sig(signals, "interruption_event")
                 or _sig(signals, "interruption_pattern")
@@ -499,7 +502,7 @@ class CompoundPatternEngine:
         # low_engagement, letting the same signal satisfy two slots. Separated:
         # low_talk uses only the talk-time signal; low_engagement uses only attention.
         components = {
-            "low_talk": _sig(signals, "dominance_score"),
+            "low_talk": _sig(signals, "dominance_score", "passive"),
             "backward_lean":  _sig(signals, "body_lean", "backward_lean"),
             "gaze_avoidance": (
                 _sig(signals, "screen_contact", "low_screen_contact")
