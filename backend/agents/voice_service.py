@@ -11,6 +11,7 @@ startup() calls warm_up() which loads Whisper into memory.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import time
@@ -99,7 +100,10 @@ class VoiceAgentService(BaseAgentService):
             getattr(ac, "run_diarization", True) if ac else True,
         )
 
-        transcript = self._transcriber.transcribe(
+        # transcribe() blocks (cloud upload + polling, or local Whisper); run it in
+        # the pool so /quick-transcribe doesn't stall the event loop.
+        transcribe = functools.partial(
+            self._transcriber.transcribe,
             str(file_path),
             num_speakers=request.num_speakers,
             language=getattr(tc, "language", None) if tc else None,
@@ -118,6 +122,7 @@ class VoiceAgentService(BaseAgentService):
                 not getattr(ac, "run_behavioural", True) and getattr(ac, "run_entity_extraction", True)
             ) if ac else False,
         )
+        transcript = await asyncio.get_running_loop().run_in_executor(self._thread_pool, transcribe)
 
         elapsed = time.time() - start_time
         speakers = list({seg["speaker"] for seg in transcript["segments"]})

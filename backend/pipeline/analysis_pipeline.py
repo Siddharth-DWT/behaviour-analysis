@@ -111,10 +111,86 @@ class AnalysisPipeline:
         """
         Background task: full analysis pipeline.
 
-        All exceptions caught and logged — never propagated to caller.
-        Mirrors services/api_gateway/main.py::_run_pipeline() with HTTP calls
-        replaced by direct in-process service method calls.
+        All exceptions are caught here — never propagated to the caller. An
+        unexpected failure anywhere in the stages marks the session failed
+        (Redis + DB), fires the analysis.failed webhook and deletes ephemeral
+        media, so no session is left stuck in "processing".
         """
+        try:
+            await self._run_inner(
+                session_id=session_id, file_path=file_path, video_path=video_path,
+                meeting_type=meeting_type, num_speakers=num_speakers, pool=pool,
+                org_id=org_id, user_id=user_id, run_behavioural=run_behavioural,
+                title=title, transcription_config=transcription_config,
+                analysis_config=analysis_config, user_email=user_email,
+                retain_media=retain_media, callback_url=callback_url,
+                include_media_in_webhook=include_media_in_webhook,
+            )
+        except Exception as exc:
+            logger.exception("[%s] Pipeline failed: %s", session_id, exc)
+            await self._fail_session(
+                session_id=session_id, step="failed", error=str(exc), pool=pool,
+                callback_url=callback_url, title=title, meeting_type=meeting_type,
+                file_path=file_path, retain_media=retain_media,
+            )
+
+    async def _fail_session(
+        self,
+        *,
+        session_id: str,
+        step: str,
+        error: str,
+        pool,
+        callback_url: Optional[str],
+        title: str,
+        meeting_type: str,
+        file_path: str,
+        retain_media: bool,
+    ) -> None:
+        """Mark a session failed everywhere, notify, and drop ephemeral media. Never raises."""
+        await self._set_state(
+            session_id, SessionStateRecord(status="failed", current_step=step, error=error),
+        )
+        await self._try_update_status(session_id, "failed", pool=pool)
+        await self._fire_webhook(
+            session_id=session_id,
+            event="analysis.failed",
+            status="failed",
+            callback_url=callback_url,
+            pool=pool,
+            title=title,
+            meeting_type=meeting_type,
+            duration_seconds=0.0,
+            signal_counts={},
+            error=error,
+        )
+        if not retain_media:
+            try:
+                Path(file_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    async def _run_inner(
+        self,
+        *,
+        session_id: str,
+        file_path: str,
+        video_path: Optional[str],
+        meeting_type: str,
+        num_speakers: Optional[int],
+        pool,
+        org_id: str,
+        user_id: str,
+        run_behavioural: bool,
+        title: str,
+        transcription_config: Optional[dict],
+        analysis_config: Optional[dict],
+        user_email: str,
+        retain_media: bool,
+        callback_url: Optional[str],
+        include_media_in_webhook: bool,
+    ) -> None:
+        """The pipeline stages. Unexpected exceptions propagate to run()."""
         transcription_config = transcription_config or {}
         analysis_config = analysis_config or {}
         logger.info(
@@ -154,28 +230,11 @@ class AnalysisPipeline:
             )
         except Exception as exc:
             logger.error("[%s] Voice Agent failed: %s", session_id, exc)
-            await self._redis_repo.set_session_state(
-                session_id,
-                SessionStateRecord(status="failed", current_step="transcribing", error=str(exc)),
+            await self._fail_session(
+                session_id=session_id, step="transcribing", error=str(exc), pool=pool,
+                callback_url=callback_url, title=title, meeting_type=meeting_type,
+                file_path=file_path, retain_media=retain_media,
             )
-            await self._try_update_status(session_id, "failed", pool=pool)
-            await self._fire_webhook(
-                session_id=session_id,
-                event="analysis.failed",
-                status="failed",
-                callback_url=callback_url,
-                pool=pool,
-                title=title,
-                meeting_type=meeting_type,
-                duration_seconds=0.0,
-                signal_counts={},
-                error=str(exc),
-            )
-            if not retain_media:
-                try:
-                    Path(file_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
             return
 
         duration_seconds = voice_result.get("duration_seconds", 0)
@@ -365,6 +424,7 @@ class AnalysisPipeline:
         await self._set_step(session_id, "fusion")
         video_signals: list[dict] = []
         video_speaker_map = dict(speaker_map)
+        weak_faces: set[str] = set()
 
         if vid_signals:
             video_signals = vid_signals
@@ -384,7 +444,7 @@ class AnalysisPipeline:
                         face_signal_counts[spk] = face_signal_counts.get(spk, 0) + 1
 
             # Drop Face_* with < MIN_FACE_SIGNALS before anything else
-            weak_faces: set[str] = {fid for fid, cnt in face_signal_counts.items() if cnt < MIN_FACE_SIGNALS}
+            weak_faces = {fid for fid, cnt in face_signal_counts.items() if cnt < MIN_FACE_SIGNALS}
             if weak_faces:
                 before = len(video_signals)
                 video_signals = [s for s in video_signals if s.get("speaker_id", "") not in weak_faces]
@@ -458,11 +518,16 @@ class AnalysisPipeline:
         elif face_embeddings_from_video:
             try:
                 from core.speaker_registry import match_or_create_by_face_only
+                # Weak faces were dropped above — registering them would create
+                # registry identities with no signals. video_speaker_map holds the
+                # Face_N speaker rows, so their appearances get a speaker FK.
                 speaker_identity_map = await match_or_create_by_face_only(
                     pool=pool,
                     session_id=session_id,
-                    face_embeddings=face_embeddings_from_video,
-                    speaker_map=speaker_map,
+                    face_embeddings={
+                        k: v for k, v in face_embeddings_from_video.items() if k not in weak_faces
+                    },
+                    speaker_map=video_speaker_map,
                     org_id=org_id,
                 )
                 logger.info("[%s] Face-only identity: %s", session_id, speaker_identity_map)
@@ -478,6 +543,7 @@ class AnalysisPipeline:
                 if label.startswith("Face_")
                 and label not in speaker_identity_map
                 and label not in linked_face_labels
+                and label not in weak_faces
             }
             if non_speaking:
                 try:
@@ -770,9 +836,14 @@ class AnalysisPipeline:
             except Exception as exc:
                 logger.warning("[%s] Completion email failed (non-fatal): %s", session_id, exc)
 
-        _cleanup_old_recordings()
-        await _cleanup_expired_media_buffers()
-        await self._redis_repo.set_session_state(
+        # Housekeeping for OTHER sessions — must never block this session's
+        # completion state, webhook or ephemeral-media delete below.
+        try:
+            _cleanup_old_recordings()
+            await _cleanup_expired_media_buffers()
+        except Exception as exc:
+            logger.warning("[%s] Media housekeeping failed (non-fatal): %s", session_id, exc)
+        await self._set_state(
             session_id,
             SessionStateRecord(status=final_status, current_step="completed"),
         )
@@ -787,15 +858,21 @@ class AnalysisPipeline:
             if retain_media:
                 media_available = True
             else:
-                media_expires_at = datetime.now(timezone.utc) + timedelta(
-                    hours=_WEBHOOK_MEDIA_BUFFER_HOURS
-                )
-                await set_session_media_buffer(
-                    session_id,
-                    media_url=str(Path(file_path).resolve()),
-                    expires_at=media_expires_at,
-                )
-                media_available = True
+                try:
+                    media_expires_at = datetime.now(timezone.utc) + timedelta(
+                        hours=_WEBHOOK_MEDIA_BUFFER_HOURS
+                    )
+                    await set_session_media_buffer(
+                        session_id,
+                        media_url=str(Path(file_path).resolve()),
+                        expires_at=media_expires_at,
+                    )
+                    media_available = True
+                except Exception as exc:
+                    # Not recorded → the buffer sweep would never delete it; fall
+                    # back to deleting now and send no media_url.
+                    media_expires_at = None
+                    logger.warning("[%s] Media buffer record failed (non-fatal): %s", session_id, exc)
 
         # Completion webhook — signed POST to the caller's callback_url (non-fatal).
         await self._fire_webhook(
@@ -956,10 +1033,18 @@ class AnalysisPipeline:
     # ── Private helpers ───────────────────────────────────────────────────────
 
     async def _set_step(self, session_id: str, step: str, error: str = "") -> None:
-        await self._redis_repo.set_session_state(
+        await self._set_state(
             session_id,
             SessionStateRecord(status="running", current_step=step, error=error),
         )
+
+    async def _set_state(self, session_id: str, record: "SessionStateRecord") -> None:
+        """Progress/status write to Redis. A Redis error is logged, never raised —
+        progress display must not abort the analysis or skip failure handling."""
+        try:
+            await self._redis_repo.set_session_state(session_id, record)
+        except Exception as exc:
+            logger.warning("[%s] Session state write failed (non-fatal): %s", session_id, exc)
 
     async def _persist_signals(
         self,

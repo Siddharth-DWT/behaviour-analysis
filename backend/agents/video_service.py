@@ -185,18 +185,22 @@ class VideoAgentService(BaseAgentService):
             await self._lock_manager.release(session_id, self.name, lock_token)
             raise
 
-        # Signals ready — pipeline can proceed immediately
-        from services.video_agent.main import _publish_video_artifacts
-        _publish_video_artifacts(session_id, analysis)
-        _set_video_status(self._redis_repo, session_id, "completed", signal_count=len(analysis.signals))
-        await self._event_store.append(
-            session_id,
-            EventRecord(
-                session_id=session_id, agent=self.name,
-                event_type="signals_ready",
-                payload={"signal_count": len(analysis.signals)},
-            ),
-        )
+        # Signals ready — pipeline can proceed immediately. Publishing is
+        # bookkeeping: a Redis error here must not discard 10-90 min of analysis.
+        try:
+            from services.video_agent.main import _publish_video_artifacts
+            _publish_video_artifacts(session_id, analysis)
+            _set_video_status(self._redis_repo, session_id, "completed", signal_count=len(analysis.signals))
+            await self._event_store.append(
+                session_id,
+                EventRecord(
+                    session_id=session_id, agent=self.name,
+                    event_type="signals_ready",
+                    payload={"signal_count": len(analysis.signals)},
+                ),
+            )
+        except Exception as exc:
+            logger.warning("[%s] Video artifact publish failed (signals kept): %s", session_id, exc)
 
         logger.info("[%s] Video signals ready: %d signals", session_id, len(analysis.signals))
 

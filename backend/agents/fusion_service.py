@@ -115,392 +115,395 @@ class FusionAgentService(BaseAgentService):
         if not lock_token:
             raise RuntimeError(f"Fusion agent already processing session {session_id}")
 
-        await self._redis_repo.set_session_state(
-            session_id, SessionStateRecord(status="running", current_step=self.name)
-        )
-        await self._redis_repo.set_agent_status(
-            session_id, self.name,
-            AgentStatusRecord(status="running", summary_key="summary:fusion"),
-        )
-        await self._event_store.append(
-            session_id,
-            EventRecord(session_id=session_id, agent=self.name, event_type="agent_started", payload={}),
-        )
-
-        _profile = None
+        # The lock is released on every exit path — an exception used to leave
+        # it held for its 30-minute TTL, blocking a retry of this session.
         try:
-            from shared.config.content_type_profile import ContentTypeProfile
-            _profile = ContentTypeProfile(content_type)
-        except ImportError:
-            pass
+            await self._redis_repo.set_session_state(
+                session_id, SessionStateRecord(status="running", current_step=self.name)
+            )
+            await self._redis_repo.set_agent_status(
+                session_id, self.name,
+                AgentStatusRecord(status="running", summary_key="summary:fusion"),
+            )
+            await self._event_store.append(
+                session_id,
+                EventRecord(session_id=session_id, agent=self.name, event_type="agent_started", payload={}),
+            )
 
-        voice_dicts = [s.model_dump() for s in request.voice_signals]
-        language_dicts = [s.model_dump() for s in request.language_signals]
+            _profile = None
+            try:
+                from shared.config.content_type_profile import ContentTypeProfile
+                _profile = ContentTypeProfile(content_type)
+            except ImportError:
+                pass
 
-        # Gateway bundles video signals in voice_dicts with agent="video"
-        video_dicts = [s for s in voice_dicts if s.get("agent") == "video"]
-        pure_voice_dicts = [s for s in voice_dicts if s.get("agent") != "video"]
+            voice_dicts = [s.model_dump() for s in request.voice_signals]
+            language_dicts = [s.model_dump() for s in request.language_signals]
 
-        logger.info(
-            "[%s] Fusion: %d voice + %d language + %d video signals",
-            session_id, len(pure_voice_dicts), len(language_dicts), len(video_dicts),
-        )
+            # Gateway bundles video signals in voice_dicts with agent="video"
+            video_dicts = [s for s in voice_dicts if s.get("agent") == "video"]
+            pure_voice_dicts = [s for s in voice_dicts if s.get("agent") != "video"]
 
-        # ── Step 1: Buffer signals ──────────────────────────────────────────
-        buffer = SignalBuffer()
-        buffer.add_many(pure_voice_dicts)
-        buffer.add_many(language_dicts)
-        buffer.add_many(video_dicts)
+            logger.info(
+                "[%s] Fusion: %d voice + %d language + %d video signals",
+                session_id, len(pure_voice_dicts), len(language_dicts), len(video_dicts),
+            )
 
-        speakers = buffer.speakers
-        ref_time = _max_time(pure_voice_dicts + language_dicts + video_dicts)
+            # ── Step 1: Buffer signals ──────────────────────────────────────────
+            buffer = SignalBuffer()
+            buffer.add_many(pure_voice_dicts)
+            buffer.add_many(language_dicts)
+            buffer.add_many(video_dicts)
 
-        all_fusion_signals: list[dict] = []
-        all_unified_states: list[dict] = []
-        all_alerts: list[dict] = []
+            speakers = buffer.speakers
+            ref_time = _max_time(pure_voice_dicts + language_dicts + video_dicts)
 
-        # ── Step 2: Per-speaker pairwise + compound (parallel) ──────────────
-        rule_engine = self._rule_engine
-        compound_engine = self._compound_engine
+            all_fusion_signals: list[dict] = []
+            all_unified_states: list[dict] = []
+            all_alerts: list[dict] = []
 
-        def _alerts_for(speaker_id: str, sigs: list[dict]) -> list[dict]:
-            return [
-                alert
-                for fs in sigs
-                if fs.get("confidence", 0) >= 0.50
-                for alert in [_create_alert(session_id, speaker_id, fs, content_type, _profile)]
-                if alert
-            ]
+            # ── Step 2: Per-speaker pairwise + compound (parallel) ──────────────
+            rule_engine = self._rule_engine
+            compound_engine = self._compound_engine
 
-        async def _analyse_speaker(speaker_id: str) -> dict:
-            speaker_voice = buffer.get_signals(
-                speaker_id, "voice",
-                window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
-            ) or [s for s in pure_voice_dicts if s.get("speaker_id") == speaker_id]
+            def _alerts_for(speaker_id: str, sigs: list[dict]) -> list[dict]:
+                return [
+                    alert
+                    for fs in sigs
+                    if fs.get("confidence", 0) >= 0.50
+                    for alert in [_create_alert(session_id, speaker_id, fs, content_type, _profile)]
+                    if alert
+                ]
 
-            speaker_language = buffer.get_signals(
-                speaker_id, "language",
-                window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
-            ) or [s for s in language_dicts if s.get("speaker_id") == speaker_id]
+            async def _analyse_speaker(speaker_id: str) -> dict:
+                speaker_voice = buffer.get_signals(
+                    speaker_id, "voice",
+                    window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
+                ) or [s for s in pure_voice_dicts if s.get("speaker_id") == speaker_id]
 
-            speaker_video = buffer.get_signals(
-                speaker_id, "video",
-                window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
-            ) or [s for s in video_dicts if s.get("speaker_id") == speaker_id]
+                speaker_language = buffer.get_signals(
+                    speaker_id, "language",
+                    window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
+                ) or [s for s in language_dicts if s.get("speaker_id") == speaker_id]
 
-            if not speaker_voice and not speaker_language:
-                if not speaker_video:
-                    return {"signals": [], "state": None, "alerts": []}
-                # Video-only person (a Face_N with no confident voice link): only
-                # the video-only pairwise rule (FUSION-06) can fire; compound
-                # patterns and the unified state need voice/language input.
-                v_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_video]
-                v_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_video]
-                video_only = rule_engine.evaluate(
+                speaker_video = buffer.get_signals(
+                    speaker_id, "video",
+                    window_ms=WINDOW_SHORT_MS, reference_time_ms=ref_time,
+                ) or [s for s in video_dicts if s.get("speaker_id") == speaker_id]
+
+                if not speaker_voice and not speaker_language:
+                    if not speaker_video:
+                        return {"signals": [], "state": None, "alerts": []}
+                    # Video-only person (a Face_N with no confident voice link): only
+                    # the video-only pairwise rule (FUSION-06) can fire; compound
+                    # patterns and the unified state need voice/language input.
+                    v_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_video]
+                    v_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_video]
+                    video_only = rule_engine.evaluate(
+                        speaker_id=speaker_id,
+                        voice_signals=[],
+                        language_signals=[],
+                        video_signals=speaker_video,
+                        window_start_ms=min(v_starts),
+                        window_end_ms=max(v_ends),
+                        content_type=content_type,
+                        profile=_profile,
+                    )
+                    return {
+                        "signals": video_only,
+                        "state": None,
+                        "alerts": _alerts_for(speaker_id, video_only),
+                    }
+
+                all_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_voice + speaker_language + speaker_video]
+                all_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_voice + speaker_language + speaker_video]
+                window_start = min(all_starts) if all_starts else 0
+                window_end   = max(all_ends)   if all_ends   else 0
+
+                fusion_signals = rule_engine.evaluate(
                     speaker_id=speaker_id,
-                    voice_signals=[],
-                    language_signals=[],
+                    voice_signals=speaker_voice,
+                    language_signals=speaker_language,
                     video_signals=speaker_video,
-                    window_start_ms=min(v_starts),
-                    window_end_ms=max(v_ends),
+                    window_start_ms=window_start,
+                    window_end_ms=window_end,
                     content_type=content_type,
                     profile=_profile,
                 )
+
+                # Compound patterns — per-segment evaluation with ±5s signal window
+                compound_signals: list[dict] = []
+                if compound_engine is not None:
+                    all_speaker_sigs = speaker_voice + speaker_language + speaker_video + fusion_signals
+                    COMPOUND_ALIGN_MS = 5_000
+                    segment_windows: set[tuple[int, int]] = {
+                        (s.get("window_start_ms", 0), s.get("window_end_ms", 0))
+                        for s in speaker_voice + speaker_language
+                        if s.get("window_start_ms", 0) >= 0
+                        and s.get("window_end_ms", 0) > s.get("window_start_ms", 0)
+                    }
+                    for seg_start, seg_end in sorted(segment_windows):
+                        zone_start = seg_start - COMPOUND_ALIGN_MS
+                        zone_end   = seg_end   + COMPOUND_ALIGN_MS
+                        seg_sigs = [
+                            s for s in all_speaker_sigs
+                            if s.get("window_start_ms", 0) < zone_end
+                            and s.get("window_end_ms",   0) > zone_start
+                        ]
+                        if len(seg_sigs) < 3:
+                            continue
+                        # Timestamps use the earliest/latest contributing signal so compound
+                        # badges align with the visual event, not the voice segment boundary.
+                        _starts = [s.get("window_start_ms", seg_start) for s in seg_sigs]
+                        _ends   = [s.get("window_end_ms",   seg_end)   for s in seg_sigs]
+                        compound_signals.extend(compound_engine.evaluate(
+                            speaker_id=speaker_id,
+                            voice_signals=[s for s in seg_sigs if s.get("agent") == "voice"],
+                            language_signals=[s for s in seg_sigs if s.get("agent") == "language"],
+                            video_signals=[s for s in seg_sigs if s.get("agent") in ("facial", "body", "gaze", "video")],
+                            fusion_signals=[s for s in seg_sigs if s.get("agent") == "fusion"],
+                            window_start_ms=min(_starts),
+                            window_end_ms=max(_ends),
+                        ))
+
+                    # Session-wide frequency cap — highest-confidence per signal_type
+                    _MAX_FIRES = {
+                        "peak_performance": 2, "genuine_engagement": 2,
+                        "active_disengagement": 2, "conflict_escalation": 2,
+                        "deception_cluster": 1, "emotional_suppression": 2,
+                    }
+                    if compound_signals:
+                        fire_counts: dict[str, int] = defaultdict(int)
+                        deduped: list[dict] = []
+                        for s in sorted(compound_signals, key=lambda x: x.get("confidence", 0), reverse=True):
+                            st = s.get("signal_type", "")
+                            cap = _MAX_FIRES.get(st, 3)
+                            if fire_counts[st] < cap:
+                                deduped.append(s)
+                                fire_counts[st] += 1
+                        compound_signals = deduped
+
+                fusion_signals = fusion_signals + compound_signals
+
+                state = compute_unified_state(
+                    speaker_id=speaker_id,
+                    voice_signals=speaker_voice,
+                    language_signals=speaker_language,
+                    fusion_signals=fusion_signals,
+                )
+
                 return {
-                    "signals": video_only,
-                    "state": None,
-                    "alerts": _alerts_for(speaker_id, video_only),
+                    "signals": fusion_signals,
+                    "state": state,
+                    "alerts": _alerts_for(speaker_id, fusion_signals),
                 }
 
-            all_starts = [_to_int(s.get("window_start_ms", 0)) for s in speaker_voice + speaker_language + speaker_video]
-            all_ends   = [_to_int(s.get("window_end_ms",   0)) for s in speaker_voice + speaker_language + speaker_video]
-            window_start = min(all_starts) if all_starts else 0
-            window_end   = max(all_ends)   if all_ends   else 0
+            speaker_results = await asyncio.gather(*[_analyse_speaker(sid) for sid in speakers])
+            for result in speaker_results:
+                all_fusion_signals.extend(result["signals"])
+                if result["state"] is not None:
+                    all_unified_states.append(asdict(result["state"]))
+                all_alerts.extend(result["alerts"])
 
-            fusion_signals = rule_engine.evaluate(
-                speaker_id=speaker_id,
-                voice_signals=speaker_voice,
-                language_signals=speaker_language,
-                video_signals=speaker_video,
-                window_start_ms=window_start,
-                window_end_ms=window_end,
-                content_type=content_type,
-                profile=_profile,
-            )
-
-            # Compound patterns — per-segment evaluation with ±5s signal window
-            compound_signals: list[dict] = []
-            if compound_engine is not None:
-                all_speaker_sigs = speaker_voice + speaker_language + speaker_video + fusion_signals
-                COMPOUND_ALIGN_MS = 5_000
-                segment_windows: set[tuple[int, int]] = {
-                    (s.get("window_start_ms", 0), s.get("window_end_ms", 0))
-                    for s in speaker_voice + speaker_language
-                    if s.get("window_start_ms", 0) >= 0
-                    and s.get("window_end_ms", 0) > s.get("window_start_ms", 0)
-                }
-                for seg_start, seg_end in sorted(segment_windows):
-                    zone_start = seg_start - COMPOUND_ALIGN_MS
-                    zone_end   = seg_end   + COMPOUND_ALIGN_MS
-                    seg_sigs = [
-                        s for s in all_speaker_sigs
-                        if s.get("window_start_ms", 0) < zone_end
-                        and s.get("window_end_ms",   0) > zone_start
-                    ]
-                    if len(seg_sigs) < 3:
-                        continue
-                    # Timestamps use the earliest/latest contributing signal so compound
-                    # badges align with the visual event, not the voice segment boundary.
-                    _starts = [s.get("window_start_ms", seg_start) for s in seg_sigs]
-                    _ends   = [s.get("window_end_ms",   seg_end)   for s in seg_sigs]
-                    compound_signals.extend(compound_engine.evaluate(
-                        speaker_id=speaker_id,
-                        voice_signals=[s for s in seg_sigs if s.get("agent") == "voice"],
-                        language_signals=[s for s in seg_sigs if s.get("agent") == "language"],
-                        video_signals=[s for s in seg_sigs if s.get("agent") in ("facial", "body", "gaze", "video")],
-                        fusion_signals=[s for s in seg_sigs if s.get("agent") == "fusion"],
-                        window_start_ms=min(_starts),
-                        window_end_ms=max(_ends),
-                    ))
-
-                # Session-wide frequency cap — highest-confidence per signal_type
-                _MAX_FIRES = {
-                    "peak_performance": 2, "genuine_engagement": 2,
-                    "active_disengagement": 2, "conflict_escalation": 2,
-                    "deception_cluster": 1, "emotional_suppression": 2,
-                }
-                if compound_signals:
-                    fire_counts: dict[str, int] = defaultdict(int)
-                    deduped: list[dict] = []
-                    for s in sorted(compound_signals, key=lambda x: x.get("confidence", 0), reverse=True):
-                        st = s.get("signal_type", "")
-                        cap = _MAX_FIRES.get(st, 3)
-                        if fire_counts[st] < cap:
-                            deduped.append(s)
-                            fire_counts[st] += 1
-                    compound_signals = deduped
-
-            fusion_signals = fusion_signals + compound_signals
-
-            state = compute_unified_state(
-                speaker_id=speaker_id,
-                voice_signals=speaker_voice,
-                language_signals=speaker_language,
-                fusion_signals=fusion_signals,
-            )
-
-            return {
-                "signals": fusion_signals,
-                "state": state,
-                "alerts": _alerts_for(speaker_id, fusion_signals),
-            }
-
-        speaker_results = await asyncio.gather(*[_analyse_speaker(sid) for sid in speakers])
-        for result in speaker_results:
-            all_fusion_signals.extend(result["signals"])
-            if result["state"] is not None:
-                all_unified_states.append(asdict(result["state"]))
-            all_alerts.extend(result["alerts"])
-
-        logger.info(
-            "[%s] Pairwise+compound: %d fusion signals, %d alerts",
-            session_id, len(all_fusion_signals), len(all_alerts),
-        )
-
-        # ── Step 2.5: Temporal patterns (session-level) ─────────────────────
-        if self._temporal_engine is not None:
-            all_source = pure_voice_dicts + language_dicts + video_dicts
-            session_start_ms = min(
-                (_to_int(s.get("window_start_ms", 0)) for s in all_source), default=0
-            )
-            for sid in speakers:
-                temporal_sigs = self._temporal_engine.evaluate(
-                    speaker_id=sid,
-                    all_signals=[s for s in all_source if s.get("speaker_id") == sid],
-                    session_start_ms=session_start_ms,
-                    session_end_ms=ref_time,
-                )
-                all_fusion_signals.extend(temporal_sigs)
-
-        # ── Step 2.6: Interrogation compound patterns (session-level) ─────────
-        if content_type == "interrogation_video":
-            try:
-                from services.fusion_agent.interrogation_patterns import InterrogationCompoundPatterns
-                all_source = pure_voice_dicts + language_dicts + video_dicts
-                interrog_compound = InterrogationCompoundPatterns().evaluate(
-                    all_signals=all_source + all_fusion_signals,
-                    speakers=speakers,
-                    session_id=session_id,
-                )
-                all_fusion_signals.extend(interrog_compound)
-                if interrog_compound:
-                    logger.info(
-                        "[%s] Interrogation compound patterns: %d signal(s)",
-                        session_id, len(interrog_compound),
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "[%s] Interrogation compound patterns failed (non-fatal): %s",
-                    session_id, exc,
-                )
-
-        # ── Step 2.7: False confession risk assessment (session-level) ────────
-        if content_type == "interrogation_video":
-            try:
-                from services.fusion_agent.interrogation_patterns import FalseConfessionRiskAssessor
-                all_source = pure_voice_dicts + language_dicts + video_dicts
-                risk_signals = FalseConfessionRiskAssessor().evaluate(
-                    all_signals=all_source + all_fusion_signals,
-                    speakers=speakers,
-                    session_id=session_id,
-                )
-                all_fusion_signals.extend(risk_signals)
-                if risk_signals:
-                    logger.info(
-                        "[%s] FalseConfessionRisk: %d assessment(s)",
-                        session_id, len(risk_signals),
-                    )
-            except Exception as exc:
-                logger.warning(
-                    "[%s] False confession risk assessment failed (non-fatal): %s",
-                    session_id, exc,
-                )
-
-        # ── Step 3: Publish to Redis Streams ────────────────────────────────
-        if _HAS_BUS:
-            published = 0
-            for signal in all_fusion_signals:
-                try:
-                    await message_bus.publish_signal(
-                        session_id=session_id, agent=self.name,
-                        speaker_id=signal.get("speaker_id", "unknown"),
-                        signal_type=signal.get("signal_type", ""),
-                        value=signal.get("value"),
-                        value_text=signal.get("value_text", ""),
-                        confidence=signal.get("confidence", 0.5),
-                        window_start_ms=signal.get("window_start_ms", 0),
-                        window_end_ms=signal.get("window_end_ms", 0),
-                        metadata=signal.get("metadata"),
-                    )
-                    published += 1
-                except Exception as exc:
-                    self._warn(f"Signal publish failed: {exc}")
-            for alert in all_alerts:
-                try:
-                    await message_bus.publish_alert(
-                        session_id=session_id,
-                        speaker_id=alert.get("speaker_id", ""),
-                        alert_type=alert.get("alert_type", ""),
-                        severity=alert.get("severity", "yellow"),
-                        title=alert.get("title", ""),
-                        description=alert.get("description", ""),
-                        evidence=alert.get("evidence"),
-                    )
-                except Exception:
-                    pass
-            logger.info("[%s] Published %d fusion signals + %d alerts", session_id, published, len(all_alerts))
-
-        # Extract entities + conversation from upstream summaries
-        entities = (request.language_summary or {}).get("entities", {})
-        conversation_summary = (request.voice_summary or {}).get("conversation", {})
-        video_summary = request.video_summary or {}
-
-        # ── Step 4: Signal graph + analytics ───────────────────────────────
-        graph_json: dict = {}
-        key_paths: list = []
-        graph_insights: dict = {}
-        try:
-            graph = SignalGraph()
-            graph.build_from_session(
-                voice_signals=pure_voice_dicts,
-                language_signals=language_dicts + conversation_summary.get("signals", []),
-                fusion_signals=all_fusion_signals,
-                transcript_segments=[],
-                entities=entities,
-                video_signals=video_dicts,
-            )
-            graph_json = graph.to_json()
-            key_paths = graph.get_key_paths(max_paths=5)
-            analytics = GraphAnalytics(graph)
-            graph_insights = analytics.compute_all(content_type=content_type)
-            graph_signals = self._rule_engine.evaluate_graph_insights(
-                graph_insights, speakers, all_fusion_signals,
-                content_type=content_type, profile=_profile,
-            )
-            all_fusion_signals.extend(graph_signals)
             logger.info(
-                "[%s] Signal graph: %d nodes, %d edges, %d key paths, %d graph signals",
-                session_id,
-                graph_json["stats"]["node_count"],
-                graph_json["stats"]["edge_count"],
-                len(key_paths), len(graph_signals),
+                "[%s] Pairwise+compound: %d fusion signals, %d alerts",
+                session_id, len(all_fusion_signals), len(all_alerts),
             )
-        except Exception as exc:
-            self._warn(f"Signal graph/analytics failed (non-fatal): {exc}")
 
-        # ── Step 5: Narrative report ────────────────────────────────────────
-        report = None
-        if request.generate_report:
-            t_rep = time.time()
-            all_ts = [_to_int(s.get("window_end_ms", 0)) for s in voice_dicts + language_dicts]
-            duration_seconds = (max(all_ts) - min(all_ts)) / 1000.0 if all_ts else 0
+            # ── Step 2.5: Temporal patterns (session-level) ─────────────────────
+            if self._temporal_engine is not None:
+                all_source = pure_voice_dicts + language_dicts + video_dicts
+                session_start_ms = min(
+                    (_to_int(s.get("window_start_ms", 0)) for s in all_source), default=0
+                )
+                for sid in speakers:
+                    temporal_sigs = self._temporal_engine.evaluate(
+                        speaker_id=sid,
+                        all_signals=[s for s in all_source if s.get("speaker_id") == sid],
+                        session_start_ms=session_start_ms,
+                        session_end_ms=ref_time,
+                    )
+                    all_fusion_signals.extend(temporal_sigs)
 
-            report = await generate_session_narrative(
+            # ── Step 2.6: Interrogation compound patterns (session-level) ─────────
+            if content_type == "interrogation_video":
+                try:
+                    from services.fusion_agent.interrogation_patterns import InterrogationCompoundPatterns
+                    all_source = pure_voice_dicts + language_dicts + video_dicts
+                    interrog_compound = InterrogationCompoundPatterns().evaluate(
+                        all_signals=all_source + all_fusion_signals,
+                        speakers=speakers,
+                        session_id=session_id,
+                    )
+                    all_fusion_signals.extend(interrog_compound)
+                    if interrog_compound:
+                        logger.info(
+                            "[%s] Interrogation compound patterns: %d signal(s)",
+                            session_id, len(interrog_compound),
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] Interrogation compound patterns failed (non-fatal): %s",
+                        session_id, exc,
+                    )
+
+            # ── Step 2.7: False confession risk assessment (session-level) ────────
+            if content_type == "interrogation_video":
+                try:
+                    from services.fusion_agent.interrogation_patterns import FalseConfessionRiskAssessor
+                    all_source = pure_voice_dicts + language_dicts + video_dicts
+                    risk_signals = FalseConfessionRiskAssessor().evaluate(
+                        all_signals=all_source + all_fusion_signals,
+                        speakers=speakers,
+                        session_id=session_id,
+                    )
+                    all_fusion_signals.extend(risk_signals)
+                    if risk_signals:
+                        logger.info(
+                            "[%s] FalseConfessionRisk: %d assessment(s)",
+                            session_id, len(risk_signals),
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[%s] False confession risk assessment failed (non-fatal): %s",
+                        session_id, exc,
+                    )
+
+            # ── Step 3: Publish to Redis Streams ────────────────────────────────
+            if _HAS_BUS:
+                published = 0
+                for signal in all_fusion_signals:
+                    try:
+                        await message_bus.publish_signal(
+                            session_id=session_id, agent=self.name,
+                            speaker_id=signal.get("speaker_id", "unknown"),
+                            signal_type=signal.get("signal_type", ""),
+                            value=signal.get("value"),
+                            value_text=signal.get("value_text", ""),
+                            confidence=signal.get("confidence", 0.5),
+                            window_start_ms=signal.get("window_start_ms", 0),
+                            window_end_ms=signal.get("window_end_ms", 0),
+                            metadata=signal.get("metadata"),
+                        )
+                        published += 1
+                    except Exception as exc:
+                        self._warn(f"Signal publish failed: {exc}")
+                for alert in all_alerts:
+                    try:
+                        await message_bus.publish_alert(
+                            session_id=session_id,
+                            speaker_id=alert.get("speaker_id", ""),
+                            alert_type=alert.get("alert_type", ""),
+                            severity=alert.get("severity", "yellow"),
+                            title=alert.get("title", ""),
+                            description=alert.get("description", ""),
+                            evidence=alert.get("evidence"),
+                        )
+                    except Exception:
+                        pass
+                logger.info("[%s] Published %d fusion signals + %d alerts", session_id, published, len(all_alerts))
+
+            # Extract entities + conversation from upstream summaries
+            entities = (request.language_summary or {}).get("entities", {})
+            conversation_summary = (request.voice_summary or {}).get("conversation", {})
+            video_summary = request.video_summary or {}
+
+            # ── Step 4: Signal graph + analytics ───────────────────────────────
+            graph_json: dict = {}
+            key_paths: list = []
+            graph_insights: dict = {}
+            try:
+                graph = SignalGraph()
+                graph.build_from_session(
+                    voice_signals=pure_voice_dicts,
+                    language_signals=language_dicts + conversation_summary.get("signals", []),
+                    fusion_signals=all_fusion_signals,
+                    transcript_segments=[],
+                    entities=entities,
+                    video_signals=video_dicts,
+                )
+                graph_json = graph.to_json()
+                key_paths = graph.get_key_paths(max_paths=5)
+                analytics = GraphAnalytics(graph)
+                graph_insights = analytics.compute_all(content_type=content_type)
+                graph_signals = self._rule_engine.evaluate_graph_insights(
+                    graph_insights, speakers, all_fusion_signals,
+                    content_type=content_type, profile=_profile,
+                )
+                all_fusion_signals.extend(graph_signals)
+                logger.info(
+                    "[%s] Signal graph: %d nodes, %d edges, %d key paths, %d graph signals",
+                    session_id,
+                    graph_json["stats"]["node_count"],
+                    graph_json["stats"]["edge_count"],
+                    len(key_paths), len(graph_signals),
+                )
+            except Exception as exc:
+                self._warn(f"Signal graph/analytics failed (non-fatal): {exc}")
+
+            # ── Step 5: Narrative report ────────────────────────────────────────
+            report = None
+            if request.generate_report:
+                t_rep = time.time()
+                all_ts = [_to_int(s.get("window_end_ms", 0)) for s in voice_dicts + language_dicts]
+                duration_seconds = (max(all_ts) - min(all_ts)) / 1000.0 if all_ts else 0
+
+                report = await generate_session_narrative(
+                    session_id=session_id,
+                    duration_seconds=duration_seconds,
+                    speakers=speakers,
+                    voice_summary=request.voice_summary or {},
+                    language_summary=request.language_summary or {},
+                    fusion_signals=all_fusion_signals,
+                    unified_states=all_unified_states,
+                    meeting_type=content_type,
+                    entities=entities,
+                    graph_analytics=graph_insights,
+                    conversation_summary=conversation_summary,
+                    video_summary=video_summary,
+                    transcript_segments=request.transcript_segments or [],
+                    speaker_names=request.speaker_names or {},
+                )
+                logger.info("[%s] Narrative report in %.1fs", session_id, time.time() - t_rep)
+
+            elapsed = time.time() - start_time
+            logger.info(
+                "[%s] Fusion Agent complete: %d signals, %d alerts, %d states in %.1fs",
+                session_id, len(all_fusion_signals), len(all_alerts), len(all_unified_states), elapsed,
+            )
+
+            summary = _build_fusion_summary(all_fusion_signals, all_unified_states, all_alerts)
+            summary["signal_graph"] = graph_json
+            summary["key_paths"] = key_paths
+            summary["graph_analytics"] = graph_insights
+
+            await self._redis_repo.write_artifact(
+                session_id, "summary:fusion",
+                {"summary": summary, "alerts": all_alerts},
+            )
+            await self._redis_repo.set_agent_status(
+                session_id, self.name,
+                AgentStatusRecord(status="completed", signal_count=len(all_fusion_signals), summary_key="summary:fusion"),
+            )
+            await self._event_store.append(
+                session_id,
+                EventRecord(
+                    session_id=session_id, agent=self.name,
+                    event_type="agent_completed",
+                    payload={"signal_count": len(all_fusion_signals)},
+                ),
+            )
+            return FusionAnalyseResponse(
                 session_id=session_id,
-                duration_seconds=duration_seconds,
                 speakers=speakers,
-                voice_summary=request.voice_summary or {},
-                language_summary=request.language_summary or {},
                 fusion_signals=all_fusion_signals,
                 unified_states=all_unified_states,
-                meeting_type=content_type,
-                entities=entities,
-                graph_analytics=graph_insights,
-                conversation_summary=conversation_summary,
-                video_summary=video_summary,
-                transcript_segments=request.transcript_segments or [],
-                speaker_names=request.speaker_names or {},
+                alerts=all_alerts,
+                report=report,
+                summary=summary,
             )
-            logger.info("[%s] Narrative report in %.1fs", session_id, time.time() - t_rep)
-
-        elapsed = time.time() - start_time
-        logger.info(
-            "[%s] Fusion Agent complete: %d signals, %d alerts, %d states in %.1fs",
-            session_id, len(all_fusion_signals), len(all_alerts), len(all_unified_states), elapsed,
-        )
-
-        summary = _build_fusion_summary(all_fusion_signals, all_unified_states, all_alerts)
-        summary["signal_graph"] = graph_json
-        summary["key_paths"] = key_paths
-        summary["graph_analytics"] = graph_insights
-
-        await self._redis_repo.write_artifact(
-            session_id, "summary:fusion",
-            {"summary": summary, "alerts": all_alerts},
-        )
-        await self._redis_repo.set_agent_status(
-            session_id, self.name,
-            AgentStatusRecord(status="completed", signal_count=len(all_fusion_signals), summary_key="summary:fusion"),
-        )
-        await self._event_store.append(
-            session_id,
-            EventRecord(
-                session_id=session_id, agent=self.name,
-                event_type="agent_completed",
-                payload={"signal_count": len(all_fusion_signals)},
-            ),
-        )
-        await self._lock_manager.release(session_id, self.name, lock_token)
-
-        return FusionAnalyseResponse(
-            session_id=session_id,
-            speakers=speakers,
-            fusion_signals=all_fusion_signals,
-            unified_states=all_unified_states,
-            alerts=all_alerts,
-            report=report,
-            summary=summary,
-        )
+        finally:
+            await self._lock_manager.release(session_id, self.name, lock_token)
 
 
 # ── Module-level helpers (identical to fusion_agent/main.py) ─────────────────
