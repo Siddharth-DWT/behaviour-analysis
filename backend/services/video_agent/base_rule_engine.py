@@ -66,6 +66,36 @@ class BaseVideoRuleEngine(ABC):
         t = (face_box_area - min_area) / (ceiling - min_area)
         return round(0.6 + 0.4 * max(0.0, min(1.0, t)), 4)
 
+    @staticmethod
+    def _coords_for(windows) -> dict:
+        """
+        Face position metadata averaged over the windows a signal is built from.
+
+        Multi-window and cross-speaker rules emit outside the per-window loop, so
+        `_current_w` is not their window; they pass this as metadata instead
+        (explicit metadata wins over the _current_w auto-injection).
+        Returns {} when no window has a face position.
+        """
+        placed = [
+            w for w in windows
+            if (getattr(w, "face_centre_x", 0.0) or 0.0) > 0
+            or (getattr(w, "face_centre_y", 0.0) or 0.0) > 0
+        ]
+        if not placed:
+            return {}
+        n = len(placed)
+        coords = {
+            "face_centre_x": round(sum(w.face_centre_x for w in placed) / n, 3),
+            "face_centre_y": round(sum(w.face_centre_y for w in placed) / n, 3),
+        }
+        areas = [w.face_box_area_mean for w in placed if (w.face_box_area_mean or 0) > 0]
+        if areas:
+            coords["face_box_area"] = round(sum(areas) / len(areas), 4)
+        rates = [w.face_detection_rate for w in placed if (w.face_detection_rate or 0) > 0]
+        if rates:
+            coords["face_detection_rate"] = round(sum(rates) / len(rates), 3)
+        return coords
+
     def _make_signal(
         self,
         rule_id: str,
@@ -87,7 +117,9 @@ class BaseVideoRuleEngine(ABC):
         if metadata:
             base_meta.update(metadata)
         # Auto-inject face grid position from the current window if available.
-        # Set self._current_w = w in each rule engine's evaluate loop.
+        # Set self._current_w = w in each rule engine's per-window loop and reset it
+        # to None after the loop; rules built from several windows pass
+        # _coords_for(windows) in metadata instead.
         if w is not None:
             cx = round(getattr(w, "face_centre_x", 0.0), 3)
             cy = round(getattr(w, "face_centre_y", 0.0), 3)

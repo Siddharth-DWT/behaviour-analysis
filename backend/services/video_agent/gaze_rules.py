@@ -115,6 +115,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
 
             signals += [s for s in window_signals if s is not None]
 
+        self._current_w = None   # never let a later multi-window rule inherit this window
         return signals
 
     # Approximate conversion: iris offset (normalised by eye width) → degrees.
@@ -337,6 +338,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
             delta         = avg_on_screen - bl.screen_engagement_rate
             block_start   = block[0].window_start_ms
             block_end     = block[-1].window_end_ms
+            block_coords  = self._coords_for(block)
 
             # Speaking/listening context from WindowFeatures.is_speaking
             speaking_frames  = sum(1 for w in block if getattr(w, "is_speaking", True))
@@ -363,6 +365,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                     window_start_ms=block_start,
                     window_end_ms=block_end,
                     metadata={
+                        **block_coords,
                         "avg_on_screen_pct":    round(avg_on_screen, 4),
                         "baseline_engagement":  round(bl.screen_engagement_rate, 4),
                         "context":              "speaking" if is_speaking else "listening",
@@ -384,6 +387,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                     window_start_ms=block_start,
                     window_end_ms=block_end,
                     metadata={
+                        **block_coords,
                         "avg_on_screen_pct":    round(avg_on_screen, 4),
                         "baseline_engagement":  round(bl.screen_engagement_rate, 4),
                         "context":              "speaking" if is_speaking else "listening",
@@ -411,6 +415,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         run_count = 0
         run_start_ms: int = 0
         run_end_ms: int = 0
+        run_windows: list[WindowFeatures] = []
 
         def _flush_run() -> None:
             if run_count >= self.DISTRACT_RUN_WINDOWS:
@@ -426,6 +431,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                     window_start_ms=run_start_ms,
                     window_end_ms=run_end_ms,
                     metadata={
+                        **self._coords_for(run_windows),
                         "consecutive_windows": run_count,
                         "duration_seconds": round(duration_s, 2),
                     },
@@ -437,15 +443,19 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                 # distraction windows across long absences into a false event.
                 _flush_run()
                 run_count = 0
+                run_windows = []
                 continue
             if w.gaze_on_screen_pct < self.GAZE_OFF_THRESHOLD:
                 if run_count == 0:
                     run_start_ms = w.window_start_ms
+                    run_windows = []
                 run_count += 1
                 run_end_ms = w.window_end_ms
+                run_windows.append(w)
             else:
                 _flush_run()
                 run_count = 0
+                run_windows = []
 
         _flush_run()
         return signals
@@ -513,7 +523,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                 sync_rate  = len(sync_events) / max(len(wins_a), 1)
                 confidence = min(sync_rate * 1.5, 0.40)  # hard cap 0.40
 
-                for sp in (sp_a, sp_b):
+                for sp, sp_wins in ((sp_a, wins_a), (sp_b, wins_b)):
                     signals.append(self._make_signal(
                         rule_id="GAZE-SYNC-01",
                         signal_type="gaze_synchrony",
@@ -524,6 +534,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                         window_start_ms=session_start,
                         window_end_ms=session_end,
                         metadata={
+                            **self._coords_for(sp_wins),   # each member's own face
                             "pair": f"{sp_a}+{sp_b}",
                             "sync_break_count": len(sync_events),
                             "sync_rate": round(sync_rate, 4),

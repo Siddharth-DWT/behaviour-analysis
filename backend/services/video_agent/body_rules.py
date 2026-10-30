@@ -265,6 +265,7 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                 ]
 
         # Cross-speaker rule (needs all speakers simultaneously)
+        self._current_w = None   # the last speaker's window must not stamp other signals
         signals += self._rule_mirror(windows_by_speaker, baselines)
 
         logger.info(f"[{session_id}] BodyRuleEngine: {len(signals)} signals")
@@ -1404,7 +1405,7 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                 session_start = min(w.window_start_ms for w in all_wins)
                 session_end   = max(w.window_end_ms   for w in all_wins)
 
-                for sp in (sp_a, sp_b):
+                for sp, sp_wins in ((sp_a, wins_a), (sp_b, wins_b)):
                     signals.append(self._make_signal(
                         rule_id="BODY-MIRROR-01",
                         signal_type="body_mirroring",
@@ -1415,6 +1416,7 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                         window_start_ms=session_start,
                         window_end_ms=session_end,
                         metadata={
+                            **self._coords_for(sp_wins),   # each member's own face
                             "pair": f"{sp_a}+{sp_b}",
                             "mirror_event_count": len(mirror_events),
                             "mirror_rate": round(mirror_rate, 4),

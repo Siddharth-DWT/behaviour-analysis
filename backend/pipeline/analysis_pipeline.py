@@ -434,6 +434,12 @@ class AnalysisPipeline:
             }
 
         speaker_identity_map: dict = {}
+        if speaker_embeddings or face_embeddings_from_video:
+            try:
+                from core.speaker_registry import clear_session_appearances
+                await clear_session_appearances(pool, session_id)
+            except Exception as exc:
+                logger.warning("[%s] Clearing stale appearances failed (non-fatal): %s", session_id, exc)
         if speaker_embeddings:
             try:
                 from core.speaker_registry import match_or_create_speakers

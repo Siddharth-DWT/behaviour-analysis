@@ -1194,14 +1194,19 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
     if (regId) (registryGroups[regId] ??= []).push(spkId);
   }
 
-  // Pass 2 — pick canonical (most signals) per registry group; build toCanonical map
+  // Pass 2 — alias a Face_N only to the one Speaker_N it was locked to in this
+  // session (same rule as the backend). Collapsing every label that shares a
+  // registry_id merged two different on-screen faces after a bad identity match,
+  // and the merged box flipped between both positions.
   const toCanonical: Record<string, string> = {};
   for (const spkIds of Object.values(registryGroups)) {
     if (spkIds.length <= 1) continue;
-    const sigCount = (id: string) => signals.filter((s) => s.speaker_id === id).length;
-    const canonical = [...spkIds].sort((a, b) => sigCount(b) - sigCount(a))[0];
+    const speakers = spkIds.filter((id) => id.startsWith("Speaker_"));
+    if (speakers.length !== 1) continue;
     for (const id of spkIds) {
-      if (id !== canonical) toCanonical[id] = canonical;
+      if (id.startsWith("Face_") && speakerRoster[id]?.match_method === "session_lip_sync_lock") {
+        toCanonical[id] = speakers[0];
+      }
     }
   }
   // Keep the ref in sync so computeActive can use it without being a dependency
@@ -1224,6 +1229,9 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
         signals: VideoSignal[];
         faceCentreX: number;
         faceCentreY: number;
+        // Start of the presence_detected window the position came from, or -1
+        // while the position is only a behavioural signal's fallback.
+        presenceStartMs: number;
       }
     > = {};
 
@@ -1245,27 +1253,38 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
       const cx = hasFacePos ? (s.metadata!.face_centre_x as number) : undefined;
       const cy = hasFacePos ? (s.metadata!.face_centre_y as number) : undefined;
 
-      const g = groups[canonId];
+      // Box position comes from this face's own presence_detected window (the
+      // tracker's per-window centre). Behavioural signals only attach to the group;
+      // their coordinates are a fallback for when no presence window is active.
+      const isPresence = s.signal_type === "presence_detected";
+      const startMs = Number(s.start_ms ?? 0);
+      let g = groups[canonId];
       if (!g) {
-        groups[canonId] = {
+        g = groups[canonId] = {
           rawId: canonId,
           label: resolveDisplayLabel(rosterEntry, canonId),
-          signals: [s],
-          faceCentreX: cx ?? 0,
-          faceCentreY: cy ?? 0,
+          signals: [],
+          faceCentreX: 0,
+          faceCentreY: 0,
+          presenceStartMs: -1,
         };
-      } else {
-        g.signals.push(s);
-        if (cx != null && cy != null) {
-          // Only update face position from signals that carry actual face metadata,
-          // using the most recent such signal to follow natural head movement.
-          const latestWithPos = g.signals
-            .filter((x) => x.metadata?.face_centre_x != null)
-            .reduce((a, b) => ((a.start_ms ?? 0) > (b.start_ms ?? 0) ? a : b));
-          if (latestWithPos === s) {
-            g.faceCentreX = cx;
-            g.faceCentreY = cy;
-          }
+      }
+      g.signals.push(s);
+      if (cx == null || cy == null) continue;
+      if (isPresence) {
+        if (startMs >= g.presenceStartMs) {
+          g.faceCentreX = cx;
+          g.faceCentreY = cy;
+          g.presenceStartMs = startMs;
+        }
+      } else if (g.presenceStartMs < 0) {
+        // Fallback: most recent behavioural signal that carries a position.
+        const latestWithPos = g.signals
+          .filter((x) => x.signal_type !== "presence_detected" && x.metadata?.face_centre_x != null)
+          .reduce((a, b) => ((a.start_ms ?? 0) > (b.start_ms ?? 0) ? a : b));
+        if (latestWithPos === s) {
+          g.faceCentreX = cx;
+          g.faceCentreY = cy;
         }
       }
     }

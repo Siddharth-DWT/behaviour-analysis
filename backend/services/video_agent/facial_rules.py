@@ -158,6 +158,7 @@ class FacialRuleEngine(BaseVideoRuleEngine):
                 ]
                 prev_w = w
 
+        self._current_w = None
         logger.info(f"[{session_id}] FacialRuleEngine: {len(signals)} signals")
         return signals
 

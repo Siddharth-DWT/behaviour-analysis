@@ -390,21 +390,66 @@ async def _upsert_appearance(
     match_method: str,
     confidence: float,
 ) -> None:
-    await pool.execute("""
-        INSERT INTO speaker_appearances
-            (registry_id, session_id, speaker_id,
-             speaker_label, match_method, match_confidence)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        ON CONFLICT (registry_id, session_id, speaker_label) DO UPDATE
-            SET match_method     = EXCLUDED.match_method,
-                match_confidence = EXCLUDED.match_confidence
-    """,
-        _coerce_uuid(registry_id),
+    """
+    Link (session_id, speaker_label) to exactly one registry identity.
+
+    Rows linking the same label to a *different* identity are removed first:
+    the table's unique key includes registry_id, so a re-analysis that matched
+    the label differently used to leave both rows, and every join on
+    (session_id, speaker_label) then returned each signal twice. The conflict
+    target is kept on the original key so this works before and after
+    migration 12 (which adds the (session_id, speaker_label) unique index).
+    A manual identification (dashboard) always wins over an automatic match.
+    """
+    reg_uuid = _coerce_uuid(registry_id)
+    sess_uuid = _coerce_uuid(session_id)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if match_method != "manual":
+                manual_reg = await conn.fetchval(
+                    """
+                    SELECT registry_id FROM speaker_appearances
+                    WHERE session_id = $1 AND speaker_label = $2 AND match_method = 'manual'
+                    LIMIT 1
+                    """,
+                    sess_uuid, speaker_label,
+                )
+                if manual_reg is not None and manual_reg != reg_uuid:
+                    return
+            await conn.execute(
+                """
+                DELETE FROM speaker_appearances
+                WHERE session_id = $1 AND speaker_label = $2 AND registry_id <> $3
+                """,
+                sess_uuid, speaker_label, reg_uuid,
+            )
+            await conn.execute("""
+                INSERT INTO speaker_appearances
+                    (registry_id, session_id, speaker_id,
+                     speaker_label, match_method, match_confidence)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (registry_id, session_id, speaker_label) DO UPDATE
+                    SET match_method     = EXCLUDED.match_method,
+                        match_confidence = EXCLUDED.match_confidence
+            """,
+                reg_uuid,
+                sess_uuid,
+                _coerce_uuid(speaker_db_id) if speaker_db_id else None,
+                speaker_label,
+                match_method,
+                confidence,
+            )
+
+
+async def clear_session_appearances(pool, session_id: str) -> None:
+    """
+    Drop this session's automatic appearance links before re-linking, so labels
+    that no longer exist after a re-analysis don't keep a stale identity.
+    Manual identifications ('manual', set from the dashboard) are kept.
+    """
+    await pool.execute(
+        "DELETE FROM speaker_appearances WHERE session_id = $1 AND match_method <> 'manual'",
         _coerce_uuid(session_id),
-        _coerce_uuid(speaker_db_id) if speaker_db_id else None,
-        speaker_label,
-        match_method,
-        confidence,
     )
 
 

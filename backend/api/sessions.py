@@ -457,12 +457,20 @@ async def get_video_signals(
                s.window_start_ms, s.window_end_ms, s.agent,
                s.metadata, sp.speaker_label,
                sr.display_name AS registry_name,
-               sr.id           AS registry_id
+               sr.id           AS registry_id,
+               sa.match_method AS match_method
         FROM signals s
         LEFT JOIN speakers sp ON sp.id = s.speaker_id
-        LEFT JOIN speaker_appearances sa
-               ON sa.session_id    = s.session_id
-              AND sa.speaker_label = sp.speaker_label
+        -- One appearance per label: a plain join returns every signal once per
+        -- appearance row, and re-analysis can leave several rows for one label.
+        LEFT JOIN LATERAL (
+            SELECT a.registry_id, a.match_method
+            FROM   speaker_appearances a
+            WHERE  a.session_id    = s.session_id
+              AND  a.speaker_label = sp.speaker_label
+            ORDER  BY a.match_confidence DESC NULLS LAST, a.registry_id NULLS LAST
+            LIMIT  1
+        ) sa ON TRUE
         LEFT JOIN speakers_registry sr ON sr.id = sa.registry_id
         WHERE s.session_id = $1
           AND (
@@ -505,6 +513,7 @@ async def get_video_signals(
             "speaker_id":   spk_label,
             "speaker_name": speaker_name,
             "registry_id":  str(r["registry_id"]) if r["registry_id"] else "",
+            "match_method": r["match_method"] or "",
             "start_ms":     r["window_start_ms"],
             "end_ms":       r["window_end_ms"],
             "agent":        r["agent"] or "",
@@ -526,44 +535,86 @@ async def get_video_signals(
         or s["signal_type"] in _PANEL_SIGNAL_TYPES
     ]
 
-    # Merge duplicate speaker labels that share the same registry identity.
-    # Canonical preference: Speaker_* before Face_*, then alphabetical.
-    registry_groups: dict[str, list[str]] = {}
+    aliases = _session_lock_aliases(signals, session_id)
     for sig in signals:
-        reg = sig.get("registry_id")
-        spk = sig.get("speaker_id")
-        if reg and spk:
-            registry_groups.setdefault(reg, []).append(spk)
+        canonical = aliases.get(sig["speaker_id"])
+        if canonical:
+            sig["raw_speaker_id"] = sig["speaker_id"]
+            sig["speaker_id"]     = canonical
+            sig["speaker_name"]   = canonical
 
-    canonical_by_registry: dict[str, str] = {
-        reg: sorted(set(labels), key=lambda x: (0 if x.startswith("Speaker_") else 1, x))[0]
-        for reg, labels in registry_groups.items()
-    }
-
-    for sig in signals:
-        reg = sig.get("registry_id")
-        if reg and reg in canonical_by_registry:
-            canonical = canonical_by_registry[reg]
-            if sig["speaker_id"] != canonical:
-                sig["raw_speaker_id"] = sig["speaker_id"]
-                sig["speaker_id"]     = canonical
-                sig["speaker_name"]   = canonical
-
-    # Build speaker → grid_position fallback map from face-coord signals
-    speaker_positions: dict[str, str] = {}
-    for sig in signals:
-        spk = sig["speaker_id"]
-        pos = sig["metadata"].get("grid_position", "")
-        if spk and pos and spk not in speaker_positions:
-            speaker_positions[spk] = pos
-
-    for sig in signals:
-        if not sig["metadata"].get("grid_position"):
-            spk = sig["speaker_id"]
-            if spk and spk in speaker_positions:
-                sig["metadata"]["grid_position"] = speaker_positions[spk]
+    _fill_grid_positions(signals)
 
     return {"session_id": session_id, "signals": signals}
+
+
+_SESSION_LOCK_METHOD = "session_lip_sync_lock"
+
+
+def _session_lock_aliases(signals: list[dict], session_id: str = "") -> dict[str, str]:
+    """
+    {Face_N: Speaker_N} for faces locked to a voice in this session.
+
+    A Face_N is aliased only when its appearance was written by the session
+    face→speaker lock and exactly one Speaker_N shares its registry identity.
+    Any other labels sharing a registry_id stay separate: a cross-session
+    ArcFace match can be wrong, and merging two on-screen faces makes one
+    person's box flip between both positions. Such groups are logged.
+    """
+    by_reg: dict[str, dict[str, str]] = {}   # registry_id → {label: match_method}
+    for sig in signals:
+        reg, spk = sig.get("registry_id"), sig.get("speaker_id")
+        if reg and spk:
+            by_reg.setdefault(reg, {})[spk] = sig.get("match_method", "")
+
+    aliases: dict[str, str] = {}
+    for reg, labels in by_reg.items():
+        speakers = [l for l in labels if l.startswith("Speaker_")]
+        faces = [l for l in labels if l.startswith("Face_")]
+        locked = [f for f in faces if labels[f] == _SESSION_LOCK_METHOD]
+        if len(speakers) == 1:
+            for f in locked:
+                aliases[f] = speakers[0]
+        unaliased = [l for l in labels if l not in aliases and l not in speakers[:1]]
+        if unaliased:
+            logger.warning(
+                "[%s] registry %s shared by %s — kept separate (suspected bad identity match)",
+                session_id, reg, sorted(labels),
+            )
+    return aliases
+
+
+def _fill_grid_positions(signals: list[dict]) -> None:
+    """
+    Give signals without face coordinates the grid position of their speaker's
+    nearest presence_detected window in time (bisect over per-speaker sorted
+    presence starts — O(P log P + S log P)), instead of the first position seen.
+    """
+    import bisect
+
+    presence: dict[str, list[tuple[int, str]]] = {}
+    for sig in signals:
+        pos = sig["metadata"].get("grid_position", "")
+        if sig["signal_type"] == "presence_detected" and pos and sig["speaker_id"]:
+            presence.setdefault(sig["speaker_id"], []).append((int(sig["start_ms"] or 0), pos))
+    for series in presence.values():
+        series.sort()
+    starts = {spk: [t for t, _ in series] for spk, series in presence.items()}
+
+    for sig in signals:
+        if sig["metadata"].get("grid_position"):
+            continue
+        spk = sig["speaker_id"]
+        series = presence.get(spk)
+        if not series:
+            continue
+        t = int(sig["start_ms"] or 0)
+        i = bisect.bisect_left(starts[spk], t)
+        nearest = min(
+            (c for c in (i - 1, i) if 0 <= c < len(series)),
+            key=lambda c: abs(series[c][0] - t),
+        )
+        sig["metadata"]["grid_position"] = series[nearest][1]
 
 
 # ── GET /sessions/{id}/video-speakers ─────────────────────────────────────────
@@ -626,31 +677,28 @@ async def get_video_speakers(
         except Exception:
             pass
 
-    # Canonical label: Speaker_* preferred, then alphabetical
-    reg_label_groups: dict[str, list[str]] = {}
-    for r in rows:
-        reg = str(r["registry_id"]) if r["registry_id"] else ""
-        lbl = r["speaker_label"] or ""
-        if reg and lbl:
-            reg_label_groups.setdefault(reg, []).append(lbl)
-
-    canonical_label_for_reg: dict[str, str] = {
-        reg: sorted(set(labels), key=lambda x: (0 if x.startswith("Speaker_") else 1, x))[0]
-        for reg, labels in reg_label_groups.items()
-    }
+    # Same aliasing rule as /video-signals: only a session-locked Face_N folds
+    # into its Speaker_N; other labels sharing a registry stay separate entries.
+    aliases = _session_lock_aliases(
+        [
+            {
+                "registry_id":  str(r["registry_id"]) if r["registry_id"] else "",
+                "speaker_id":   r["speaker_label"] or "",
+                "match_method": r["match_method"] or "",
+            }
+            for r in rows
+        ],
+        session_id,
+    )
 
     speakers = []
-    seen_registries: set[str] = set()
     for r in rows:
         registry_id = str(r["registry_id"]) if r["registry_id"] else ""
         slabel = r["speaker_label"] or ""
-
-        if registry_id and registry_id in seen_registries:
+        if slabel in aliases:
             continue
-        if registry_id:
-            seen_registries.add(registry_id)
 
-        canonical = canonical_label_for_reg.get(registry_id, slabel)
+        canonical = slabel
         rname = r["display_name"] or ""
         display_name = rname if (rname and not _GENERIC_SPEAKER_LABEL_RE.match(rname)) else canonical
 
@@ -659,7 +707,11 @@ async def get_video_speakers(
             "display_name":     display_name,
             "role":             r["role"] or "",
             "company":          r["company"] or "",
-            "grid_position":    label_positions.get(canonical, "") or label_positions.get(slabel, ""),
+            # A Speaker_N has no video rows of its own — use its locked face's position.
+            "grid_position":    label_positions.get(canonical, "") or next(
+                (label_positions.get(f, "") for f, s in aliases.items() if s == canonical
+                 and label_positions.get(f)), "",
+            ),
             "registry_id":      registry_id,
             "match_method":     r["match_method"] or "",
             "match_confidence": float(r["match_confidence"]) if r["match_confidence"] else 0.0,
@@ -813,16 +865,11 @@ async def identify_speaker(
     )
     speaker_db_id = speaker_row["id"] if speaker_row else None
 
-    await pool.execute(
-        """
-        INSERT INTO speaker_appearances
-            (registry_id, session_id, speaker_id, speaker_label, match_method, match_confidence)
-        VALUES ($1, $2, $3, $4, 'manual', 1.0)
-        ON CONFLICT (registry_id, session_id, speaker_label) DO UPDATE
-            SET match_method     = 'manual',
-                match_confidence = 1.0
-        """,
-        reg_uuid, sess_uuid, speaker_db_id, speaker_label,
+    from core.speaker_registry import _upsert_appearance
+    await _upsert_appearance(
+        pool, str(reg_uuid), str(sess_uuid),
+        str(speaker_db_id) if speaker_db_id else None,
+        speaker_label, "manual", 1.0,
     )
 
     return {"success": True, "registry_id": str(reg_uuid)}
