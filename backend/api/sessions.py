@@ -414,10 +414,14 @@ async def get_session_transcript(
 @router.get("/sessions/{session_id}/video-signals")
 async def get_video_signals(
     session_id: str,
+    merged: bool = Query(default=False),
     current_user: dict = Depends(get_current_user),
     pool=Depends(get_db_pool),
 ):
-    """Return video + fusion signals for playback overlay, ordered by window start."""
+    """
+    Return video + fusion signals for playback overlay, ordered by window start.
+    merged=true collapses consecutive repeats into one run per label.
+    """
     await get_accessible_session(session_id, current_user)
 
     rows = await pool.fetch(
@@ -513,8 +517,29 @@ async def get_video_signals(
             sig["speaker_name"]   = canonical
 
     _fill_grid_positions(signals)
+    signals = _apply_signal_timing(signals, merged)
 
     return {"session_id": session_id, "signals": signals}
+
+
+def _apply_signal_timing(signals: list[dict], merged: bool) -> list[dict]:
+    """
+    Fill metadata.scope for rows stored before it existed and, with merged=True,
+    collapse consecutive repeats into one run (shared/utils/signal_runs.py — the
+    same rules as the burned overlay and the dashboard player). Playback rows
+    carry start_ms/end_ms, so they are mapped onto the window fields the helper
+    reads and back.
+    """
+    from shared.utils.signal_runs import merge_runs, scope_of
+
+    for s in signals:
+        s["window_start_ms"], s["window_end_ms"] = s["start_ms"], s["end_ms"]
+        s["metadata"] = {**(s.get("metadata") or {}), "scope": scope_of(s)}
+    if merged:
+        signals = merge_runs(signals)
+    for s in signals:
+        s["start_ms"], s["end_ms"] = s.pop("window_start_ms"), s.pop("window_end_ms")
+    return signals
 
 
 _SESSION_LOCK_METHOD = "session_lip_sync_lock"

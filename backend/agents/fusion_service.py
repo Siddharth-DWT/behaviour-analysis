@@ -103,7 +103,7 @@ class FusionAgentService(BaseAgentService):
           6. Publish to Redis Streams
         """
         from services.fusion_agent.fusion_engine import SignalBuffer, compute_unified_state
-        from services.fusion_agent.sliding_window import run_pairwise
+        from services.fusion_agent.sliding_window import run_compound, run_pairwise
         from services.fusion_agent.narrative import generate_session_narrative
         from services.fusion_agent.signal_graph import SignalGraph
         from services.fusion_agent.graph_analytics import GraphAnalytics
@@ -218,45 +218,17 @@ class FusionAgentService(BaseAgentService):
                     content_type, _profile, conversation=speaker_conversation,
                 )
 
-                # Compound patterns — per-segment evaluation with ±5s signal window
+                # Compound patterns — same 10 s / 5 s sliding windows as the pairwise
+                # rules. Stamping a compound with the min/max of every contributing
+                # signal let session-wide context (body mirroring, conversation
+                # balance, 5-minute utterances) stretch it across the whole call.
                 compound_signals: list[dict] = []
                 if compound_engine is not None:
-                    all_speaker_sigs = (
-                        speaker_voice + speaker_language + speaker_video
-                        + speaker_conversation + fusion_signals
+                    compound_signals = run_compound(
+                        compound_engine, speaker_id,
+                        speaker_voice, speaker_language, speaker_video,
+                        speaker_conversation, fusion_signals, _profile,
                     )
-                    COMPOUND_ALIGN_MS = 5_000
-                    segment_windows: set[tuple[int, int]] = {
-                        (s.get("window_start_ms", 0), s.get("window_end_ms", 0))
-                        for s in speaker_voice + speaker_language
-                        if s.get("window_start_ms", 0) >= 0
-                        and s.get("window_end_ms", 0) > s.get("window_start_ms", 0)
-                    }
-                    for seg_start, seg_end in sorted(segment_windows):
-                        zone_start = seg_start - COMPOUND_ALIGN_MS
-                        zone_end   = seg_end   + COMPOUND_ALIGN_MS
-                        seg_sigs = [
-                            s for s in all_speaker_sigs
-                            if s.get("window_start_ms", 0) < zone_end
-                            and s.get("window_end_ms",   0) > zone_start
-                        ]
-                        if len(seg_sigs) < 3:
-                            continue
-                        # Timestamps use the earliest/latest contributing signal so compound
-                        # badges align with the visual event, not the voice segment boundary.
-                        _starts = [s.get("window_start_ms", seg_start) for s in seg_sigs]
-                        _ends   = [s.get("window_end_ms",   seg_end)   for s in seg_sigs]
-                        compound_signals.extend(compound_engine.evaluate(
-                            speaker_id=speaker_id,
-                            voice_signals=[s for s in seg_sigs if s.get("agent") == "voice"],
-                            language_signals=[s for s in seg_sigs if s.get("agent") == "language"],
-                            video_signals=[s for s in seg_sigs if s.get("agent") in ("facial", "body", "gaze", "video")],
-                            fusion_signals=[s for s in seg_sigs if s.get("agent") == "fusion"],
-                            conversation_signals=[s for s in seg_sigs if s.get("agent") == "conversation"],
-                            window_start_ms=min(_starts),
-                            window_end_ms=max(_ends),
-                            profile=_profile,
-                        ))
 
                     # Session-wide frequency cap — highest-confidence per signal_type
                     _MAX_FIRES = {

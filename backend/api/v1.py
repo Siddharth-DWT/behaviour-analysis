@@ -202,13 +202,21 @@ async def v1_get_signals(
     signal_type: Optional[str] = Query(default=None),
     limit: int = Query(default=1000, ge=1, le=50000),
     offset: int = Query(default=0, ge=0),
+    merged: bool = Query(default=False),
     current_user: dict = Depends(get_current_user),
 ):
-    """All signals for a session, scoped to the token's owner."""
+    """
+    All signals for a session, scoped to the token's owner. merged=true
+    collapses consecutive repeats of a label into one run (display view).
+    """
+    from shared.utils.signal_runs import merge_runs
+
     await _owned_session(session_id, current_user)
     signals = await get_signals(
         session_id, agent=agent, signal_type=signal_type, limit=limit, offset=offset,
     )
+    if merged:
+        signals = merge_runs(signals)
     return {"session_id": session_id, "signals": signals, "count": len(signals)}
 
 

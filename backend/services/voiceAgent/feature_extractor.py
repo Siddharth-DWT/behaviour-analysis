@@ -179,7 +179,27 @@ class VoiceFeatureExtractor:
         if chunks:
             return np.concatenate(chunks)
         return np.array([], dtype=np.float32)
-    
+
+    @staticmethod
+    def _concat_offset_to_abs_ms(
+        offset_ms: float, segments: list[dict], win_start_ms: int, win_end_ms: int
+    ) -> Optional[int]:
+        """
+        Map a time offset inside the audio _extract_speaker_audio concatenated
+        back to absolute media time (the concatenation drops the gaps between
+        this speaker's segments). O(segments in window).
+        """
+        consumed = 0.0
+        for seg in segments:
+            s0 = max(seg["start_ms"], win_start_ms)
+            s1 = min(seg["end_ms"], win_end_ms)
+            if s1 <= s0:
+                continue
+            if offset_ms < consumed + (s1 - s0):
+                return int(s0 + (offset_ms - consumed))
+            consumed += s1 - s0
+        return None
+
     def _extract_features(
         self, audio: np.ndarray, sr: int,
         segments: list[dict],
@@ -214,6 +234,13 @@ class VoiceFeatureExtractor:
                 features["f0_min"] = float(np.min(f0_voiced))
                 features["f0_range"] = float(np.max(f0_voiced) - np.min(f0_voiced))
                 features["voiced_fraction"] = float(len(f0_voiced) / len(f0))
+                # When the pitch peaked (absolute ms) — pitch-spike signals are
+                # stamped there instead of across the whole 5 s window.
+                voiced_f0 = np.where(voiced_flag, f0, np.nan) if voiced_flag is not None else f0
+                peak_frame = int(np.nanargmax(voiced_f0))
+                features["f0_peak_ms"] = self._concat_offset_to_abs_ms(
+                    peak_frame * 512 / sr * 1000, segments, win_start_ms, win_end_ms,
+                )
             else:
                 features["f0_mean"] = 0.0
                 features["f0_std"] = 0.0
@@ -315,7 +342,7 @@ class VoiceFeatureExtractor:
         
         # ── Filler Words (from transcript) ──
         try:
-            filler_info = self._count_fillers(segments)
+            filler_info = self._count_fillers(segments, win_start_ms, win_end_ms)
             features.update(filler_info)
         except Exception:
             features.update({
@@ -429,34 +456,62 @@ class VoiceFeatureExtractor:
             "pause_ratio": float(total_pause_ms / total_window_ms) if total_window_ms > 0 else 0.0,
         }
     
-    def _count_fillers(self, segments: list[dict]) -> dict:
+    @staticmethod
+    def _window_words(
+        seg: dict, win_start_ms: Optional[int], win_end_ms: Optional[int]
+    ) -> tuple[list[str], list[Optional[int]]]:
+        """
+        Lower-cased words of a segment with their start times (ms). With word
+        timestamps and a window, only words starting inside the window are
+        returned — a long utterance's fillers are then counted once, in the
+        window they occur, instead of in every window the utterance overlaps.
+        Without word timestamps the whole text is used, times unknown.
+        """
+        timed = [w for w in (seg.get("words") or []) if w.get("start") is not None]
+        if timed and win_start_ms is not None and win_end_ms is not None:
+            words, times = [], []
+            for w in timed:
+                t_ms = int(float(w["start"]) * 1000)          # word times are seconds
+                if win_start_ms <= t_ms < win_end_ms:
+                    words.append(str(w.get("word", "")).lower())
+                    times.append(t_ms)
+            return words, times
+        words = seg.get("text", "").lower().split()
+        return words, [None] * len(words)
+
+    def _count_fillers(
+        self, segments: list[dict],
+        win_start_ms: Optional[int] = None, win_end_ms: Optional[int] = None,
+    ) -> dict:
         """
         Count filler words from transcript segments.
         Clark & Fox Tree (2002): 'uh' = minor delay, 'um' = major delay.
+        Each detected filler carries its own start_ms when word timings exist.
         """
         PRIMARY_FILLERS = {"um", "uh", "er", "ah", "uhm", "erm"}
-        SECONDARY_FILLERS = {"like", "you know", "i mean", "sort of", "kind of", 
+        SECONDARY_FILLERS = {"like", "you know", "i mean", "sort of", "kind of",
                             "basically", "actually", "right", "okay so"}
-        
+
         fillers_detected = []
         total_words = 0
         um_count = 0
         uh_count = 0
         like_count = 0
-        
+
         for seg in segments:
-            words = seg.get("text", "").lower().split()
+            words, word_ms = self._window_words(seg, win_start_ms, win_end_ms)
             total_words += len(words)
-            
+
             for i, word in enumerate(words):
                 clean = word.strip(".,!?;:'\"")
-                
+
                 if clean in PRIMARY_FILLERS:
                     filler_type = "major_delay" if clean in {"um", "uhm"} else "minor_delay"
                     fillers_detected.append({
                         "word": clean,
                         "type": filler_type,
                         "segment_start_ms": seg.get("start_ms", 0),
+                        "start_ms": word_ms[i],
                     })
                     if clean in {"um", "uhm"}:
                         um_count += 1
@@ -471,6 +526,7 @@ class VoiceFeatureExtractor:
                             "word": bigram,
                             "type": "discourse_marker",
                             "segment_start_ms": seg.get("start_ms", 0),
+                            "start_ms": word_ms[i],
                         })
                         if "like" in bigram:
                             like_count += 1
@@ -484,11 +540,13 @@ class VoiceFeatureExtractor:
                             "word": "like",
                             "type": "discourse_marker",
                             "segment_start_ms": seg.get("start_ms", 0),
+                            "start_ms": word_ms[i],
                         })
-        
+
         filler_count = len(fillers_detected)
         filler_rate_pct = (filler_count / total_words * 100) if total_words > 0 else 0.0
-        
+        filler_times = [f["start_ms"] for f in fillers_detected if f.get("start_ms") is not None]
+
         return {
             "filler_count": filler_count,
             "filler_rate_pct": round(filler_rate_pct, 3),
@@ -496,5 +554,8 @@ class VoiceFeatureExtractor:
             "uh_count": uh_count,
             "like_count": like_count,
             "fillers_detected": fillers_detected,
+            # First/last filler word in the window — the filler signal's event span.
+            "filler_event_start_ms": min(filler_times) if filler_times else None,
+            "filler_event_end_ms": max(filler_times) if filler_times else None,
             "total_words_in_window": total_words,
         }

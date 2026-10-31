@@ -25,6 +25,51 @@ export function getSignalDisplay(
   };
 }
 
+// ── Conflict groups ─────────────────────────────────────────────────────────
+// Labels in one group contradict each other ("Strong Eye Contact" vs "Checked
+// Out", "Agreeing" vs "Disagreeing"). At any moment a person shows only the
+// strongest label of each group. Keys are `type:value_text` or plain `type`.
+const CONFLICT_GROUP: Record<string, string> = {
+  'screen_contact:sustained_eye_contact':                 'engagement',
+  'screen_contact:low_screen_contact':                    'engagement',
+  'attention_level:high_attention':                       'engagement',
+  'attention_level:reduced_attention':                    'engagement',
+  'sustained_distraction':                                'engagement',
+  'body_language_cluster:disengagement_boredom_cluster':  'engagement',
+  'head_supported:head_resting_disengagement':            'engagement',
+  'posture_transition:disengaging':                       'engagement',
+  'posture_transition:re_engaging':                       'engagement',
+  'head_nod':                                             'agreement',
+  'head_shake':                                           'agreement',
+  'cross_speaker_interaction:agreement_reaction':         'agreement',
+  'cross_speaker_interaction:disagreement_reaction':      'agreement',
+  'arms_crossed':                                         'openness',
+  'arm_posture:contracted':                               'openness',
+  'arm_posture:expansive':                                'openness',
+  'posture_transition:closing_up':                        'openness',
+  'posture_transition:defensive_shift':                   'openness',
+  'posture_transition:opening_up':                        'openness',
+};
+
+export function conflictGroup(signalType: string, valueText = ''): string | undefined {
+  return CONFLICT_GROUP[`${signalType}:${valueText}`] ?? CONFLICT_GROUP[signalType];
+}
+
+/** Keep only the highest-confidence signal of each conflict group; ungrouped pass through. O(n). */
+export function keepStrongestPerGroup<T extends { signal_type: string; value_text?: string; confidence?: number }>(
+  signals: T[],
+): T[] {
+  const best = new Map<string, T>();
+  const out: T[] = [];
+  for (const s of signals) {
+    const g = conflictGroup(s.signal_type, s.value_text ?? '');
+    if (!g) { out.push(s); continue; }
+    const prev = best.get(g);
+    if (!prev || (s.confidence ?? 0) > (prev.confidence ?? 0)) best.set(g, s);
+  }
+  return [...out, ...best.values()];
+}
+
 const SIGNAL_MAP: Record<string, SignalDisplay> = {
 
   // ── Face touch zones ────────────────────────────────────────────────────────

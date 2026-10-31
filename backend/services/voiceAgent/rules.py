@@ -125,6 +125,12 @@ class VoiceRuleEngine:
                 metadata or {},
             ))
 
+        def _event(start: Optional[int], end: Optional[int]) -> dict:
+            """metadata.event_start/end_ms for a point event inside the window."""
+            if start is None or end is None:
+                return {}
+            return {"event_start_ms": int(start), "event_end_ms": int(max(end, start))}
+
         # ── VOICE-STRESS-01: Composite Vocal Stress Score ──
         stress = self._rule_stress_01(features, baseline)
         if stress is not None:
@@ -149,6 +155,7 @@ class VoiceRuleEngine:
                      "filler_rate_pct": filler["filler_rate_pct"],
                      "delta_from_baseline": filler.get("delta", 0),
                      "credibility_impact": filler.get("credibility_impact", "none"),
+                     **_event(features.get("filler_event_start_ms"), features.get("filler_event_end_ms")),
                  })
 
         # ── VOICE-PITCH-01: Pitch Elevation Flag ──
@@ -162,6 +169,7 @@ class VoiceRuleEngine:
                      "f0_current": pitch["f0_current"],
                      "f0_baseline": pitch["f0_baseline"],
                      "delta_pct": pitch["delta_pct"],
+                     **_event(*self._around(features.get("f0_peak_ms"), window_start, window_end)),
                  })
 
         # ── VOICE-PITCH-02: Monotone Detection ──
@@ -297,7 +305,16 @@ class VoiceRuleEngine:
                 ))
 
         return signals
-    
+
+    PEAK_HALF_SPAN_MS = 250
+
+    @classmethod
+    def _around(cls, t_ms: Optional[int], lo: int, hi: int) -> tuple[Optional[int], Optional[int]]:
+        """A short span centred on a peak instant, clipped to the window."""
+        if t_ms is None:
+            return None, None
+        return max(lo, t_ms - cls.PEAK_HALF_SPAN_MS), min(hi, t_ms + cls.PEAK_HALF_SPAN_MS)
+
     # ════════════════════════════════════════════════════════
     # VOICE-STRESS-01: Composite Vocal Stress Score
     # Research: Streeter 1977, Laukka 2008, Kappen 2022

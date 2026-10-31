@@ -18,6 +18,8 @@ from __future__ import annotations
 import bisect
 from typing import Callable, Optional
 
+from shared.utils.signal_runs import merge_runs
+
 WINDOW_MS = 10_000
 HOP_MS = 5_000
 
@@ -74,32 +76,19 @@ class SlidingWindowEvaluator:
         span_start = min(_to_int(s.get("window_start_ms")) for s in everything)
         span_end = max(_to_int(s.get("window_end_ms")) for s in everything)
 
-        merged: list[dict] = []
-        # signal_type → (index into merged, window index it last fired in)
-        open_runs: dict[str, tuple[int, int]] = {}
-        w_idx = 0
+        fired: list[dict] = []
         w0 = (span_start // self._hop_ms) * self._hop_ms
         while w0 < max(span_end, span_start + 1):
             w1 = w0 + self._window_ms
             window = {name: idx.overlapping(w0, w1) for name, idx in indexes.items()}
             if any(window.get(name) for name in trigger):
-                for sig in evaluate(window, w0, w1):
-                    st = sig.get("signal_type", "")
-                    run = open_runs.get(st)
-                    if run is not None and run[1] == w_idx - 1:
-                        prev = merged[run[0]]
-                        prev["window_end_ms"] = max(_to_int(prev.get("window_end_ms")), _to_int(sig.get("window_end_ms")))
-                        if (sig.get("confidence") or 0) > (prev.get("confidence") or 0):
-                            # Keep the strongest window's evidence, but the run's span.
-                            merged[run[0]] = {**sig, "window_start_ms": prev["window_start_ms"],
-                                              "window_end_ms": prev["window_end_ms"]}
-                        open_runs[st] = (run[0], w_idx)
-                    else:
-                        merged.append(dict(sig))
-                        open_runs[st] = (len(merged) - 1, w_idx)
+                fired.extend(evaluate(window, w0, w1))
             w0 += self._hop_ms
-            w_idx += 1
-        return merged
+        # Windows overlap by 50%, so firings in adjacent windows overlap in time;
+        # a negative gap merges only those (windows two hops apart stay separate).
+        return merge_runs(
+            fired, gap_ms=-1, key=lambda s: s.get("signal_type", ""), use_event_times=False,
+        )
 
 
 def run_pairwise(
@@ -131,3 +120,41 @@ def run_pairwise(
     return SlidingWindowEvaluator().run(
         _evaluate, streams, trigger=("video",) if video_only else ("voice", "language"),
     )
+
+
+def run_compound(
+    compound_engine,
+    speaker_id: str,
+    voice: list[dict],
+    language: list[dict],
+    video: list[dict],
+    conversation: list[dict],
+    fusion: list[dict],
+    profile: Optional[object],
+) -> list[dict]:
+    """
+    Bind CompoundPatternEngine.evaluate to the same 10 s / 5 s windows as the
+    pairwise rules. The engine stamps each pattern with the window it is given,
+    so a session-wide context signal (body mirroring, conversation balance) can
+    contribute to a window but never stretches a compound across the call.
+    """
+    def _evaluate(win: dict[str, list[dict]], w0: int, w1: int) -> list[dict]:
+        if sum(len(v) for v in win.values()) < 3:
+            return []
+        return compound_engine.evaluate(
+            speaker_id=speaker_id,
+            voice_signals=win["voice"],
+            language_signals=win["language"],
+            video_signals=win["video"],
+            fusion_signals=win["fusion"],
+            conversation_signals=win["conversation"],
+            window_start_ms=w0,
+            window_end_ms=w1,
+            profile=profile,
+        )
+
+    streams = {
+        "voice": voice, "language": language, "video": video,
+        "conversation": conversation, "fusion": fusion,
+    }
+    return SlidingWindowEvaluator().run(_evaluate, streams)

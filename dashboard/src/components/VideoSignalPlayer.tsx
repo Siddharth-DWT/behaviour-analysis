@@ -1,7 +1,8 @@
 import { useRef, useState, useEffect, useCallback, useMemo } from "react";
 import { getAccessToken, getVideoSpeakers } from "../api/client";
 import type { VideoSignal, SpeakerInfo } from "../api/client";
-import { getSignalDisplay } from "../config/signalDisplayConfig";
+import { getSignalDisplay, keepStrongestPerGroup } from "../config/signalDisplayConfig";
+import { eventSpan, mergeRuns, scopeOf } from "../utils/signalTiming";
 import InterrogationSummaryPanel from "./InterrogationSummaryPanel";
 
 // ── Signal display configuration ──────────────────────────────────────────────
@@ -1071,14 +1072,28 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
   // include signals from all fragmented tracks when a canonical speaker is selected.
   const toCanonicalRef = useRef<Record<string, string>>({});
 
+  // Live labels come from "moment" signals, consecutive repeats merged into one
+  // run and timed by when the action happened. presence_detected stays per
+  // window (each window carries that moment's face position). "session" signals
+  // summarise the whole call and are listed separately, never shown live.
+  const { playbackSignals, sessionSignals } = useMemo(() => {
+    const moment = signals.filter((s) => scopeOf(s) === "moment");
+    return {
+      playbackSignals: [
+        ...moment.filter((s) => s.signal_type === "presence_detected"),
+        ...mergeRuns(moment.filter((s) => s.signal_type !== "presence_detected")),
+      ],
+      sessionSignals: signals.filter((s) => scopeOf(s) === "session"),
+    };
+  }, [signals]);
+
   const computeActive = useCallback(
     (ms: number): VideoSignal[] => {
       if (ms < 0 || !hasPlayed) return [];
       const canon = toCanonicalRef.current;
       const FORWARD_GRACE_MS = 250;
-      const filtered = signals.filter((s) => {
-        const start = Number(s.start_ms ?? 0);
-        const rawEnd = Number(s.end_ms ?? s.start_ms ?? 0);
+      const filtered = playbackSignals.filter((s) => {
+        const [start, rawEnd] = eventSpan(s);
         const end = Math.max(rawEnd, start + 1) + FORWARD_GRACE_MS;
         if (ms < start || ms > end) return false;
         const cfg = SIGNAL_CONFIG[s.signal_type];
@@ -1103,7 +1118,7 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
       }
       return Array.from(best.values());
     },
-    [signals, enabledCategories, selectedSpeaker, hasPlayed]
+    [playbackSignals, enabledCategories, selectedSpeaker, hasPlayed]
   );
 
   const tick = useCallback(() => {
@@ -1292,6 +1307,20 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
     return groups;
   }, [activeSignals, toCanonical, speakerRoster]);
 
+  // One chip per (speaker, signal, value) — the strongest instance — for the
+  // session summary strip. Interrogation summaries have their own panel.
+  const sessionSummary = useMemo(() => {
+    const best = new Map<string, VideoSignal>();
+    for (const s of sessionSignals) {
+      if (SIGNAL_CONFIG[s.signal_type]?.hidden) continue;
+      const key = `${s.speaker_id ?? ""}::${s.signal_type}::${s.value_text ?? ""}`;
+      const prev = best.get(key);
+      if (!prev || (s.confidence ?? 0) > (prev.confidence ?? 0)) best.set(key, s);
+    }
+    return Array.from(best.values());
+  }, [sessionSignals]);
+
+  // Banner from moment signals only (activeSignals never contains session scope).
   const hasIncongruence = activeSignals.some((s) =>
     (s.signal_type === "head_body_incongruence"
       || s.signal_type === "verbal_nonverbal_discordance"
@@ -1349,15 +1378,17 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
           ) : (
             <>
               {Object.entries(visibleByFace).map(([speakerId, { label, rawId, signals: sigs }]) => {
-                const prioritySigs = sigs
-                  .filter((s: VideoSignal) => {
+                // One label per conflict group (e.g. "Strong Eye Contact" vs
+                // "Checked Out") — the strongest wins, contradictions are not shown together.
+                const prioritySigs = keepStrongestPerGroup(
+                  sigs.filter((s: VideoSignal) => {
                     if (s.agent === "fusion") return false;
                     if (s.signal_type === "presence_detected") return false;
                     if (SIGNAL_CONFIG[s.signal_type]?.hidden) return false;
                     const display = getSignalDisplay(s.signal_type, s.value_text ?? "");
                     return display.priority <= (showExpanded ? 2 : 1);
                   })
-                  .sort((a: VideoSignal, b: VideoSignal) => (b.confidence || 0) - (a.confidence || 0));
+                ).sort((a: VideoSignal, b: VideoSignal) => (b.confidence || 0) - (a.confidence || 0));
                 const visibleSigs = showExpanded ? prioritySigs : prioritySigs.slice(0, 3);
                 const hasPresence = activeSignals.some((s: VideoSignal) => s.signal_type === "presence_detected" && (toCanonical[s.speaker_id ?? ""] ?? s.speaker_id) === speakerId);
                 if (visibleSigs.length === 0 && !hasPresence) return null;
@@ -1469,6 +1500,34 @@ export default function VideoSignalPlayer({ sessionId, signals, techniqueAnalysi
 
       {/* Interrogation summary panel — mounts only when interrogation signals present */}
       <InterrogationSummaryPanel signals={signals} durationMs={durationMs} techniqueAnalysis={techniqueAnalysis} />
+
+      {/* Session summary — whole-call signals (trends, conversation balance, mirroring).
+          They describe the session, not a moment, so they are never live labels. */}
+      {sessionSummary.length > 0 && (
+        <div className="rounded-lg border border-nexus-border bg-nexus-surface p-3">
+          <span className="mb-2 block text-[11px] font-medium text-nexus-text-secondary">
+            Session summary
+          </span>
+          <div className="flex flex-wrap gap-1.5">
+            {sessionSummary.map((s) => {
+              const display = getSignalDisplay(s.signal_type, s.value_text ?? "");
+              const who = s.speaker_name || s.speaker_id;
+              return (
+                <span
+                  key={`${s.speaker_id}-${s.signal_type}-${s.value_text}`}
+                  className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] text-nexus-text-primary"
+                  style={{ backgroundColor: `${display.color}22`, border: `1px solid ${display.color}55` }}
+                  title={display.description}
+                >
+                  <span className="font-mono">{display.icon}</span>
+                  <span>{display.label}</span>
+                  {who && <span className="text-nexus-text-muted">· {who}</span>}
+                </span>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* Signal timeline bar */}
       <div className="rounded-lg border border-nexus-border bg-nexus-surface p-3">

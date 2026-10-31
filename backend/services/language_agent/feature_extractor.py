@@ -10,6 +10,7 @@ Produces per-utterance feature vectors containing:
   - Power language: Lakoff/O'Barr powerless feature counting
   - Lexical statistics: word count, sentence length, question detection
 """
+import bisect
 import re
 import time
 import logging
@@ -620,12 +621,14 @@ class LanguageFeatureExtractor:
 
             # Buying signals
             buying = self._detect_buying_signals(text)
+            self._stamp_match_times(seg, text, buying["matches"])
             features["buying_signals"] = buying["matches"]
             features["buying_signal_count"] = buying["count"]
             features["buying_categories"] = buying["categories"]
 
             # Objection signals
             objections = self._detect_objection_signals(text)
+            self._stamp_match_times(seg, text, objections["matches"])
             features["objection_signals"] = objections["matches"]
             features["objection_signal_count"] = objections["count"]
             features["objection_categories"] = objections["categories"]
@@ -825,6 +828,37 @@ class LanguageFeatureExtractor:
         except Exception as e:
             logger.warning(f"LLM sentiment failed: {e}, falling back to VADER/DistilBERT")
             return None
+
+    # ── Phrase timing ──
+
+    @staticmethod
+    def _stamp_match_times(seg: dict, text: str, matches: list[dict]) -> None:
+        """
+        Add start_ms/end_ms to each pattern match: WHERE in a long utterance the
+        phrase was said. With word timestamps the char offset is mapped to the
+        word it falls in (word times are seconds); otherwise the time is
+        interpolated by character position across the segment. Matches without
+        a real position (hedge clusters) are left untimed.
+        """
+        seg_start = int(seg.get("start_ms", 0) or 0)
+        seg_end = int(seg.get("end_ms", seg_start) or seg_start)
+        words = [w for w in (seg.get("words") or []) if w.get("start") is not None]
+        token_starts = [m.start() for m in re.finditer(r"\S+", text)]
+        for match in matches:
+            phrase = match.get("matched_text", "")
+            pos = match.get("position", 0)
+            if match.get("category") == "hedge_cluster" or not phrase:
+                continue
+            end_pos = pos + len(phrase)
+            if words and len(words) == len(token_starts):
+                first = max(0, bisect.bisect_right(token_starts, pos) - 1)
+                last = max(first, bisect.bisect_left(token_starts, end_pos) - 1)
+                match["start_ms"] = int(float(words[first]["start"]) * 1000)
+                match["end_ms"] = int(float(words[last].get("end", words[last]["start"])) * 1000)
+            elif text:
+                span = seg_end - seg_start
+                match["start_ms"] = seg_start + int(span * pos / len(text))
+                match["end_ms"] = seg_start + int(span * min(end_pos, len(text)) / len(text))
 
     # ── Buying Signals (Rackham 1988 SPIN patterns) ──
 

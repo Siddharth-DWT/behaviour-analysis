@@ -167,7 +167,9 @@ curl -H "Authorization: Bearer $TOKEN" "$BASE/v1/sessions/<session_id>"
 curl -H "Authorization: Bearer $TOKEN" \
   "$BASE/v1/sessions/<session_id>/signals?agent=voice&limit=1000"
 ```
-Query params: `agent` (`voice|language|conversation|video|fusion`), `signal_type`, `limit` (≤50000), `offset`.
+Query params: `agent` (`voice|language|conversation|video|fusion`), `signal_type`, `limit` (≤50000), `offset`,
+`merged` (`true` collapses back-to-back repeats of the same label into one run — a display view; default `false`
+returns one signal per analysis window).
 
 Each signal looks like:
 ```json
@@ -516,8 +518,10 @@ Fields that can be absent are shown as `null`.
 | `value` | number | Magnitude; interpret together with `value_text`. |
 | `value_text` | string | Categorical label (e.g. `elevated_stress`). |
 | `confidence` | number | `0`–`0.85` global cap; deception-related types capped at `0.55`. |
-| `window_start_ms` / `window_end_ms` | integer | Millisecond window in the media. |
+| `window_start_ms` / `window_end_ms` | integer | Millisecond analysis window in the media (unchanged meaning). |
 | `metadata` | object | Type-specific; may include `rule_id`, face geometry, etc. |
+| `metadata.event_start_ms` / `metadata.event_end_ms` | integer, optional | When the action itself happened inside the window — first/last video frame showing it (hand to face, crossed arms, gaze away, nod/shake), the filler word, the pitch peak, or the matched phrase in an utterance. Absent for window-level judgements (emotion, attention, tone). Use these to place a label on the exact moment. |
+| `metadata.scope` | string | `"moment"` (something that happened at that time) or `"session"` (a summary of a long stretch or the whole call — trends, conversation balance, mirroring). Show `session` signals as summaries, not as moment labels. |
 
 ### `GET /v1/sessions/{id}/report` → 200 (404 if not generated yet)
 ```json

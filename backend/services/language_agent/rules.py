@@ -275,6 +275,14 @@ class LanguageRuleEngine:
         end_ms = features.get("end_ms", 0)
         active_type = content_type or self._content_type
 
+        def _matches_event(matches: list[dict]) -> dict:
+            """event_start/end_ms spanning the timed phrase matches, if any."""
+            timed = [m for m in matches if m.get("start_ms") is not None]
+            if not timed:
+                return {}
+            return {"event_start_ms": min(m["start_ms"] for m in timed),
+                    "event_end_ms": max(m.get("end_ms", m["start_ms"]) for m in timed)}
+
         def _add(rule_id: str, signal_type: str, value, value_text: str,
                  confidence: float, metadata: dict):
             if profile and profile.is_gated(rule_id):
@@ -324,6 +332,7 @@ class LanguageRuleEngine:
                     "match_count": buy["match_count"],
                     "matches": buy["matches"][:5],
                     "text_preview": features.get("text", "")[:80],
+                    **_matches_event(buy["matches"]),
                 }
                 if not speaker_role:
                     meta["needs_role_validation"] = True
@@ -340,7 +349,8 @@ class LanguageRuleEngine:
                  {"categories": obj["categories"],
                   "hedge_count": obj.get("hedge_count", 0),
                   "matches": obj["matches"][:5],
-                  "text_preview": features.get("text", "")[:80]})
+                  "text_preview": features.get("text", "")[:80],
+                  **_matches_event(obj["matches"])})
 
         # ── LANG-PWR-01: Power Language Score (all content types) ──
         pwr = self._rule_power_01(features)

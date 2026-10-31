@@ -1068,6 +1068,13 @@ class AnalysisPipeline:
     ) -> None:
         if not signals:
             return
+        # Scope ("moment" | "session") is decided on the canonical signal type and
+        # written to copies — the in-memory signals other agents read are untouched.
+        from shared.utils.signal_runs import scope_of
+        signals = [
+            {**s, "metadata": {**(s.get("metadata") or {}), "scope": scope_of(s)}}
+            for s in signals
+        ]
         # Output boundary: content-type display names are applied to copies here
         # (in memory every agent works with canonical names).
         profile = _profile_for(content_type)

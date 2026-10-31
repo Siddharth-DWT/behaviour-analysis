@@ -19,6 +19,22 @@ class BaseVideoRuleEngine(ABC):
 
     AGENT_NAME: str = "video"
 
+    # signal_type → WindowFeatures.event_spans key. Signals of these types are
+    # stamped with metadata.event_start_ms/event_end_ms (the frames that showed
+    # the action); window-average judgements (emotion, attention, posture) are
+    # not listed and keep window timing only.
+    EVENT_KEYS: dict[str, str] = {
+        "self_touch":           "hand_near_face",
+        "face_region_touch":    "hand_near_face",
+        "arms_crossed":         "arms_crossed",
+        "finger_steepling":     "steepling",
+        "head_supported":       "head_supported",
+        "hands_clasped":        "hands_clasped",
+        "gaze_direction_shift": "gaze_away",
+        "head_nod":             "head_nod",
+        "head_shake":           "head_shake",
+    }
+
     @abstractmethod
     def evaluate(
         self,
@@ -65,6 +81,21 @@ class BaseVideoRuleEngine(ABC):
             return 0.6
         t = (face_box_area - min_area) / (ceiling - min_area)
         return round(0.6 + 0.4 * max(0.0, min(1.0, t)), 4)
+
+    # Windows further apart than this mean the face left the frame (camera off,
+    # layout switch) — multi-window rules must not build one run across it.
+    PRESENCE_GAP_MS: int = 4_000
+
+    @classmethod
+    def _split_at_gaps(cls, windows) -> list[list]:
+        """Split time-ordered windows into runs with no presence gap. O(W)."""
+        runs: list[list] = []
+        for w in windows:
+            if runs and w.window_start_ms - runs[-1][-1].window_end_ms <= cls.PRESENCE_GAP_MS:
+                runs[-1].append(w)
+            else:
+                runs.append([w])
+        return runs
 
     @staticmethod
     def _coords_for(windows) -> dict:
@@ -130,6 +161,10 @@ class BaseVideoRuleEngine(ABC):
                 base_meta.setdefault("face_box_area", round(area, 4))
             if rate > 0:
                 base_meta.setdefault("face_detection_rate", round(rate, 3))
+            span = (getattr(w, "event_spans", None) or {}).get(self.EVENT_KEYS.get(signal_type, ""))
+            if span:
+                base_meta.setdefault("event_start_ms", int(span[0]))
+                base_meta.setdefault("event_end_ms", int(span[1]))
         capped_confidence = round(min(confidence, 0.85), 4)
 
         return Signal(

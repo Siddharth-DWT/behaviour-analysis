@@ -31,7 +31,7 @@ import bisect
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -311,9 +311,57 @@ class WindowFeatures:
     dominant_interaction: str = ""   # e.g. "Speaker_2_disagrees"
     interaction_count:    int = 0    # total interaction frames in this window
 
+    # ── Event timing ──────────────────────────────────────────────────────────
+    # Frame-level flag → (first_ts_ms, last_ts_ms) of the frames that showed it.
+    # Lets a signal say WHEN in the 2 s window the action happened, so the
+    # player shows "hand to chin" from 82.4 s rather than from the 82.0 s grid.
+    event_spans: dict[str, tuple[int, int]] = field(default_factory=dict)
+
     def to_dict(self) -> dict:
         from dataclasses import asdict
         return asdict(self)
+
+
+class LabelTimeline:
+    """
+    Which signal labels to draw at each frame of the burned overlay — the same
+    rules as the dashboard player: session-scope signals are summaries, not
+    on-screen labels; consecutive repeats are one run; a signal is shown for
+    the frames that showed the action (event time) when it has one.
+
+    DSA: runs sorted by start once; active_at() is a forward sweep (frames
+    arrive in time order) — amortised O(active) per frame instead of a scan of
+    every signal on every frame.
+    """
+
+    def __init__(self, signals: list) -> None:
+        from shared.utils.signal_runs import event_span, merge_runs, scope_of
+        runs = merge_runs([s for s in signals if scope_of(s) == "moment"])
+        self._items = sorted(((*event_span(s), s) for s in runs), key=lambda x: x[0])
+        self._next = 0
+        self._active: list[tuple[int, int, dict]] = []
+
+    def active_at(self, ts_ms: int) -> list[dict]:
+        while self._next < len(self._items) and self._items[self._next][0] <= ts_ms:
+            self._active.append(self._items[self._next])
+            self._next += 1
+        # Event spans can be a single frame (start == end): keep it for that frame.
+        self._active = [it for it in self._active if it[1] > ts_ms or it[0] == it[1] == ts_ms]
+        return [it[2] for it in self._active]
+
+
+# Frame-level flags whose onset/offset is recorded in WindowFeatures.event_spans.
+# BaseVideoRuleEngine maps signal types onto these keys.
+_EVENT_FLAGS: dict[str, Callable[[FrameFeatures], bool]] = {
+    "hand_near_face": lambda f: f.hand_near_face or bool(f.hand_touch_zone or f.hand_touch_zone_r),
+    "arms_crossed":   lambda f: f.arms_crossed,
+    "steepling":      lambda f: f.finger_steepling,
+    "head_supported": lambda f: f.head_supported_by_hand,
+    "hands_clasped":  lambda f: f.hands_clasped,
+    "gaze_away":      lambda f: f.face_detected and (
+        abs(f.gaze_x) >= GAZE_ON_SCREEN_THRESHOLD or abs(f.gaze_y) >= GAZE_ON_SCREEN_THRESHOLD
+    ),
+}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1035,6 +1083,12 @@ class WindowAggregator:
         if window_interaction_counts:
             wf.dominant_interaction = max(window_interaction_counts, key=lambda k: window_interaction_counts[k])
             wf.interaction_count    = sum(window_interaction_counts.values())
+
+        # ── Event spans (first/last frame showing each flag) ───────────────────
+        for name, shows in _EVENT_FLAGS.items():
+            hits = [f.timestamp_ms for f in frames if shows(f)]
+            if hits:
+                wf.event_spans[name] = (min(hits), max(hits))
 
         return wf
 
@@ -2476,16 +2530,14 @@ class OverlayRenderer:
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(tmp, fourcc, fps, (fw, fh))
 
+        timeline = LabelTimeline(signals)
         frame_idx = 0
         while cap.isOpened():
             ret, bgr = cap.read()
             if not ret:
                 break
             ts_ms = int(cap.get(cv2.CAP_PROP_POS_MSEC))
-            active = [
-                s for s in signals
-                if s.get("window_start_ms", 0) <= ts_ms < s.get("window_end_ms", ts_ms + 1)
-            ]
+            active = timeline.active_at(ts_ms)
             if active:
                 self._draw_labels(bgr, active, fh)
             writer.write(bgr)
@@ -3789,6 +3841,7 @@ class VideoFeatureExtractor:
         last_pose_result = None
         last_hand_result = None
         frame_idx = 0
+        timeline = LabelTimeline(signals)
 
         try:
             while cap.isOpened():
@@ -3806,10 +3859,7 @@ class VideoFeatureExtractor:
                     except Exception:
                         last_face_result = last_pose_result = last_hand_result = None
 
-                active = [
-                    s for s in signals
-                    if s.get("window_start_ms", 0) <= ts_ms < s.get("window_end_ms", ts_ms + 1)
-                ]
+                active = timeline.active_at(ts_ms)
                 annotated = renderer.draw_frame(
                     bgr, last_face_result, last_pose_result, last_hand_result,
                     active if active else None,

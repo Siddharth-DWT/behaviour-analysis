@@ -329,8 +329,14 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         else:
             block_size = self.CONTACT_BLOCK_WINDOWS  # default 15 (30s)
 
-        for i in range(0, len(valid_windows), block_size):
-            block = valid_windows[i: i + block_size]
+        # Blocks never span a presence gap (camera off / screenshare), otherwise a
+        # block's "eye contact" covers minutes the face was not on screen.
+        blocks = [
+            run[i: i + block_size]
+            for run in self._split_at_gaps(valid_windows)
+            for i in range(0, len(run), block_size)
+        ]
+        for block in blocks:
             if not block:
                 continue
 
@@ -438,6 +444,11 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                 ))
 
         for w in windows:
+            if run_count and w.window_start_ms - run_end_ms > self.PRESENCE_GAP_MS:
+                # No window at all for a while = face absent; same as a low-rate break.
+                _flush_run()
+                run_count = 0
+                run_windows = []
             if w.face_detection_rate < self.MIN_GAZE_RATE:
                 # Face out of frame breaks the run — pausing it would stitch
                 # distraction windows across long absences into a false event.
