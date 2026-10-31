@@ -86,6 +86,30 @@ class BaseVideoRuleEngine(ABC):
     # layout switch) — multi-window rules must not build one run across it.
     PRESENCE_GAP_MS: int = 4_000
 
+    # Screenshare thumbnails (~70–90 px faces): only coarse cues are trustworthy —
+    # head movement, gaze direction, broad expression — at reduced confidence.
+    # Blink, micro-expressions, lip and body/hand rules need detail the tile lacks.
+    THUMBNAIL_WINDOW_PCT: float = 0.5
+    THUMBNAIL_CONF_MULT: float = 0.6
+    THUMBNAIL_ALLOWED: frozenset[str] = frozenset({
+        "facial_emotion", "smile_type", "valence_arousal",
+        "head_nod", "head_shake",
+        "gaze_direction_shift", "screen_contact", "sustained_distraction",
+    })
+
+    @classmethod
+    def is_thumbnail_window(cls, w) -> bool:
+        return (getattr(w, "thumbnail_pct", 0.0) or 0.0) >= cls.THUMBNAIL_WINDOW_PCT
+
+    @classmethod
+    def apply_thumbnail_policy(cls, signals: list[dict]) -> list[dict]:
+        """Drop signal types a thumbnail cannot support. O(n)."""
+        return [
+            s for s in signals
+            if not (s.get("metadata") or {}).get("thumbnail")
+            or s.get("signal_type") in cls.THUMBNAIL_ALLOWED
+        ]
+
     @classmethod
     def _split_at_gaps(cls, windows) -> list[list]:
         """Split time-ordered windows into runs with no presence gap. O(W)."""
@@ -165,6 +189,9 @@ class BaseVideoRuleEngine(ABC):
             if span:
                 base_meta.setdefault("event_start_ms", int(span[0]))
                 base_meta.setdefault("event_end_ms", int(span[1]))
+            if self.is_thumbnail_window(w):
+                base_meta["thumbnail"] = True
+                confidence *= self.THUMBNAIL_CONF_MULT
         capped_confidence = round(min(confidence, 0.85), 4)
 
         return Signal(

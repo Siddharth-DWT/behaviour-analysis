@@ -51,6 +51,17 @@ FACE_QUALITY_ADAPTIVE: bool = os.getenv("FACE_QUALITY_ADAPTIVE", "1") == "1"
 FACE_SHARP_VAR_SHARP: float = float(os.getenv("FACE_SHARP_VAR_SHARP", "120"))
 FACE_SHARP_VAR_SOFT:  float = float(os.getenv("FACE_SHARP_VAR_SOFT",  "40"))
 
+# Screenshare thumbnails. During screenshare the speaker is a small sidebar tile
+# (~70–90 px face), below the tracker gate, so whole stretches of a call had no
+# video analysis. With this on, a screenshare layout admits faces down to
+# THUMB_MIN_FACE_PX tall; they are marked thumbnail=True, run a reduced rule set
+# at lower confidence, and get an ArcFace occupant check every
+# THUMB_ID_CHECK_FRAMES sampled frames (Zoom swaps who is in the tile).
+VIDEO_THUMBNAIL_FACES: bool = os.getenv("VIDEO_THUMBNAIL_FACES", "1") == "1"
+THUMB_MIN_FACE_PX: int = int(os.getenv("THUMB_MIN_FACE_PX", "48"))
+THUMB_ID_CHECK_FRAMES: int = int(os.getenv("THUMB_ID_CHECK_FRAMES", "10"))
+THUMB_UPSCALE: int = 3
+
 # Per-tier pixel thresholds for the four quality-adaptive face gates.
 # STANDARD rows reproduce today's normalised constants at 1080p:
 #   min_track_px=153 → (153/1080)² ≈ 0.0201   (area > 0.02 tracker gate)
@@ -153,6 +164,7 @@ class FrameFeatures:
     face_detected: bool = False
     face_count: int = 0                   # number of faces detected in this frame
     face_box_area: float = 0.0            # bounding box area (normalised, proxy for proximity)
+    thumbnail: bool = False               # screenshare sidebar face admitted below the tracker gate
 
     blendshapes: dict[str, float] = field(default_factory=dict)   # 52 named scores
 
@@ -226,6 +238,7 @@ class WindowFeatures:
     face_detection_rate: float = 0.0    # fraction of frames where face was detected
     face_box_area_mean: float = 0.0     # mean normalised bounding-box area
     face_count: int = 0                 # max faces detected in any frame of this window
+    thumbnail_pct: float = 0.0          # fraction of face frames that were screenshare thumbnails
 
     # ── Blendshapes ───────────────────────────────────────────────────────────
     blendshapes_mean: dict[str, float] = field(default_factory=dict)
@@ -938,6 +951,7 @@ class WindowAggregator:
         if face_frames:
             wf.face_box_area_mean = float(np.mean([f.face_box_area for f in face_frames]))
             wf.face_count = max(f.face_count for f in face_frames)
+            wf.thumbnail_pct = sum(1 for f in face_frames if f.thumbnail) / len(face_frames)
             wf.face_centre_x = float(np.mean([f.face_centre_x for f in face_frames]))
             wf.face_centre_y = float(np.mean([f.face_centre_y for f in face_frames]))
             # Clamp window to actual detection span so signals and the face
@@ -2612,6 +2626,84 @@ class IdentityVerifier:
         self._track_embeddings: dict[int, "np.ndarray"] = {}
         self._swap_events: list[IdentitySwapEvent] = []
         self._frames_since_check: int = 0
+        self._thumb_frames_since_check: int = 0
+        self.thumbnail_checks: int = 0        # ArcFace calls made by check_thumbnails (cost log)
+
+    # A thumbnail embedding is trusted only when InsightFace is confident it is a face.
+    THUMB_MIN_DET_SCORE: float = 0.55
+
+    def check_thumbnails(
+        self,
+        bgr: "np.ndarray",
+        timestamp_ms: int,
+        thumb_ffs: list,
+        frame_w: int,
+        frame_h: int,
+    ) -> None:
+        """
+        Occupant check for screenshare thumbnails — Zoom/Teams swap WHO is in
+        the sidebar tile at the same position. Every THUMB_ID_CHECK_FRAMES sampled
+        frames each thumbnail is cropped (3× its box), upscaled THUMB_UPSCALE×
+        and embedded; a drop below the similarity threshold records a swap so
+        TrackletSplitter gives the new occupant a fresh track.
+
+        Unlike check_frame there is no |sim| < 0.15 noise skip: two different
+        people legitimately score ≈ 0 here. Reliability comes from the detection
+        score gate instead.
+        """
+        if not thumb_ffs or not self._app or frame_w == 0 or frame_h == 0:
+            return
+        self._thumb_frames_since_check += 1
+        if self._thumb_frames_since_check < THUMB_ID_CHECK_FRAMES:
+            return
+        self._thumb_frames_since_check = 0
+
+        import cv2
+        import numpy as np
+
+        for ff in thumb_ffs:
+            side = ff.face_box_area ** 0.5
+            half = int(max(side * frame_w, side * frame_h) * 1.5)
+            cx, cy = int(ff.face_centre_x * frame_w), int(ff.face_centre_y * frame_h)
+            x1, y1 = max(0, cx - half), max(0, cy - half)
+            x2, y2 = min(frame_w, cx + half), min(frame_h, cy + half)
+            if x2 - x1 < 8 or y2 - y1 < 8:
+                continue
+            crop = cv2.resize(
+                bgr[y1:y2, x1:x2], None, fx=THUMB_UPSCALE, fy=THUMB_UPSCALE,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            self.thumbnail_checks += 1
+            try:
+                faces = self._app.get(crop)
+            except Exception as exc:
+                logger.debug("Thumbnail ArcFace error at %dms: %s", timestamp_ms, exc)
+                continue
+            tx, ty = (cx - x1) * THUMB_UPSCALE, (cy - y1) * THUMB_UPSCALE
+            faces = [f for f in (faces or []) if getattr(f, "det_score", 1.0) >= self.THUMB_MIN_DET_SCORE]
+            if not faces:
+                continue
+            face = min(faces, key=lambda f: ((f.bbox[0] + f.bbox[2]) / 2 - tx) ** 2
+                                            + ((f.bbox[1] + f.bbox[3]) / 2 - ty) ** 2)
+            emb = getattr(face, "embedding", None)
+            norm = float(np.linalg.norm(emb)) if emb is not None else 0.0
+            if norm <= 0:
+                continue
+            emb = emb / norm
+            tid = ff.face_index
+            ref = self._track_embeddings.get(tid)
+            if ref is not None:
+                sim = float(np.dot(ref, emb))
+                if sim < self._sim_threshold:
+                    self._swap_events.append(IdentitySwapEvent(
+                        track_id=tid, timestamp_ms=timestamp_ms,
+                        old_embedding=ref.copy(), new_embedding=emb.copy(),
+                    ))
+                    logger.info(
+                        "IdentityVerifier: thumbnail occupant change on track %d at %dms (sim=%.3f)",
+                        tid, timestamp_ms, sim,
+                    )
+            self._track_embeddings[tid] = emb.copy()
 
     def check_frame(
         self,
@@ -2756,11 +2848,22 @@ class IdentityVerifier:
         """
         self._frames_since_check = 999_999
 
+    def reset_references(self) -> None:
+        """
+        Forget reference embeddings on a layout change / scene cut (the tracks
+        they belong to are gone) but KEEP recorded swap events: track ids are
+        never reused after CentroidTracker.reset(), so those events still split
+        the right tracks — dropping them lost every occupant change detected
+        before the cut (e.g. all thumbnail swaps when screenshare ends).
+        """
+        self._track_embeddings.clear()
+        self._frames_since_check = 0
+        self._thumb_frames_since_check = 0
+
     def clear(self) -> None:
         """Reset all state for re-use."""
-        self._track_embeddings.clear()
+        self.reset_references()
         self._swap_events.clear()
-        self._frames_since_check = 0
 
 
 class TrackletSplitter:
@@ -3954,6 +4057,9 @@ class VideoFeatureExtractor:
         )
         _min_track_area: float = _vq.min_track_area
         _asd_min_area: float = _vq.asd_min_area
+        # Smallest face admitted while the layout is screenshare (sidebar thumbnail).
+        _thumb_min_area: float = THUMB_MIN_FACE_PX ** 2 / max(_frame_w * _frame_h, 1)
+        _thumb_frames = 0
         # Sharpness is unknown until crops exist — finalise _vq from the first
         # 20 ASD crops (Laplacian variance). The tracker gate is re-read live.
         _sharpness_vars: list[float] = []
@@ -4078,7 +4184,7 @@ class VideoFeatureExtractor:
                         if _changed_frac >= _SCENE_CUT_FRAC:
                             _cut_timestamps.append(timestamp_ms)
                             centroid_tracker.reset()
-                            identity_verifier.clear()
+                            identity_verifier.reset_references()
                             if active_tagger is not None:
                                 active_tagger.reset()
                             logger.info(
@@ -4130,7 +4236,7 @@ class VideoFeatureExtractor:
                             # Cross-shot re-ID (_cross_shot_merge) handles consolidation.
                             if self._profile_meeting_type != "room":
                                 centroid_tracker.reset()
-                                identity_verifier.clear()
+                                identity_verifier.reset_references()
                                 if active_tagger is not None:
                                     active_tagger.reset()
                             logger.info(
@@ -4153,13 +4259,11 @@ class VideoFeatureExtractor:
                         # same gate: faces below it are not tracked and get the
                         # sentinel, otherwise they keep their raw MediaPipe index
                         # (0, 1, 2 …) which collides with tracker IDs.
-                        tracked_ffs = [
-                            ff for ff in frame_features_list
-                            if ff.face_detected and ff.face_box_area > _min_track_area
-                        ]
-                        for ff in frame_features_list:
-                            if ff.face_detected and ff.face_box_area <= _min_track_area:
-                                ff.face_index = UNTRACKED_FACE_INDEX
+                        tracked_ffs = self._apply_track_gate(
+                            frame_features_list, current_layout,
+                            _min_track_area, _thumb_min_area, VIDEO_THUMBNAIL_FACES,
+                        )
+                        _thumb_frames += sum(1 for ff in tracked_ffs if ff.thumbnail)
                         centroids = [(ff.face_centre_x, ff.face_centre_y) for ff in tracked_ffs]
 
                         if centroids:
@@ -4283,6 +4387,14 @@ class VideoFeatureExtractor:
                             bgr, timestamp_ms, centroid_tracker, _frame_w, _frame_h,
                             current_layout=current_layout,
                         )
+                        # Screenshare thumbnails: check_frame skips that layout
+                        # (full-frame detection can't see a 70 px face); verify the
+                        # tile's occupant on an upscaled crop instead.
+                        identity_verifier.check_thumbnails(
+                            bgr, timestamp_ms,
+                            [ff for ff in tracked_ffs if ff.thumbnail],
+                            _frame_w, _frame_h,
+                        )
 
                         last_frame_features_list = frame_features_list
                         for ff in frame_features_list:
@@ -4340,6 +4452,11 @@ class VideoFeatureExtractor:
         # ── Split contaminated tracks at ArcFace-verified swap points ────────
         # Must run BEFORE best-crop selection so crops are always from clean,
         # single-person track segments.
+        if _thumb_frames:
+            logger.info(
+                "Screenshare thumbnails: %d face-frames admitted, %d occupant ArcFace checks",
+                _thumb_frames, identity_verifier.thumbnail_checks,
+            )
         _swap_events = identity_verifier.swap_events
         if _swap_events:
             logger.info(
@@ -4595,9 +4712,14 @@ class VideoFeatureExtractor:
                     # merge into a canonical track at the same screen position that
                     # was never on screen at the same time; otherwise keep it as an
                     # independent Face_N identity for the transient filter.
+                    # Thumbnail tracks are never merged by position: one sidebar
+                    # tile hosts different people over time, so the same position
+                    # is no evidence of the same person.
+                    _thumb_tids = {ff.face_index for ff in frames if ff.thumbnail}
                     tracks_without_emb = (
                         set(self._best_face_crops.keys())
                         - set(self._cached_embeddings.keys())
+                        - _thumb_tids
                     )
                     if tracks_without_emb:
                         pos_canonical = self._merge_tracks_by_position(
@@ -5838,6 +5960,38 @@ class VideoFeatureExtractor:
         return canonical
 
     POSITION_MERGE_MAX_DIST: float = 0.05
+
+    @staticmethod
+    def _apply_track_gate(
+        frame_features_list: "list[FrameFeatures]",
+        layout: str,
+        min_track_area: float,
+        thumb_min_area: float,
+        thumbnails_enabled: bool,
+    ) -> "list[FrameFeatures]":
+        """
+        Decide which detected faces this frame are tracked. Normally the gate is
+        the quality tier's min_track_area; during a screenshare layout it drops
+        to the thumbnail floor and faces admitted only by that lower gate are
+        marked thumbnail=True. Faces below the gate get the untracked sentinel
+        (the centroid list and the index assignment must use the same gate).
+        Returns the tracked faces in input order.
+        """
+        gate = (
+            min(min_track_area, thumb_min_area)
+            if thumbnails_enabled and layout == "screenshare"
+            else min_track_area
+        )
+        tracked: "list[FrameFeatures]" = []
+        for ff in frame_features_list:
+            if not ff.face_detected:
+                continue
+            if ff.face_box_area > gate:
+                ff.thumbnail = ff.face_box_area <= min_track_area
+                tracked.append(ff)
+            else:
+                ff.face_index = UNTRACKED_FACE_INDEX
+        return tracked
 
     @classmethod
     def _merge_tracks_by_position(

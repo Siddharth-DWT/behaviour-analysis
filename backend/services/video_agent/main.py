@@ -52,6 +52,7 @@ from .feature_extractor import (
     MeetingTypeProbe, MeetingProfile, VIDEO_LINK_SKIPPED_LAYOUTS,
 )
 from .calibration import VideoCalibrationModule, FacialBaseline, BodyBaseline, GazeBaseline
+from .base_rule_engine import BaseVideoRuleEngine
 from .facial_rules import FacialRuleEngine
 from .gaze_rules import GazeRuleEngine
 from .body_rules import BodyRuleEngine
@@ -655,22 +656,38 @@ class VideoPipeline:
                 participant_count=0,
                 annotated_video_path=None,
             ), video_path
-        with concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(len(windows_by_speaker), 4),
-        ) as bl_pool:
-            future_to_speaker = {
-                bl_pool.submit(
-                    self._calibrator.build_all_baselines,
-                    speaker_id=spk,
-                    session_id=session_id,
-                    windows=wins,
-                ): spk
-                for spk, wins in windows_by_speaker.items()
-            }
-            for fut in concurrent.futures.as_completed(future_to_speaker):
-                spk = future_to_speaker[fut]
-                facial, body, gaze = fut.result()
-                baselines[spk] = (facial, body, gaze)
+        # Thumbnail-only people whose identity was never confirmed by ArcFace get
+        # presence only: a sidebar tile changes occupant, and without an
+        # embedding nothing says whose behaviour the labels would describe.
+        rule_windows = VideoPipeline._behaviour_windows(
+            windows_by_speaker, set(artifacts.cached_embeddings),
+        )
+        if len(rule_windows) < len(windows_by_speaker):
+            logger.info(
+                "[%s] Presence only (unconfirmed screenshare thumbnail): %s",
+                session_id, sorted(set(windows_by_speaker) - set(rule_windows)),
+            )
+        if rule_windows:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(rule_windows), 4),
+            ) as bl_pool:
+                future_to_speaker = {
+                    bl_pool.submit(
+                        self._calibrator.build_all_baselines,
+                        speaker_id=spk,
+                        session_id=session_id,
+                        # Baselines from full-size face windows when there are any —
+                        # thumbnails would skew a person's normal toward tile noise.
+                        windows=[
+                            w for w in wins if not BaseVideoRuleEngine.is_thumbnail_window(w)
+                        ] or wins,
+                    ): spk
+                    for spk, wins in rule_windows.items()
+                }
+                for fut in concurrent.futures.as_completed(future_to_speaker):
+                    spk = future_to_speaker[fut]
+                    facial, body, gaze = fut.result()
+                    baselines[spk] = (facial, body, gaze)
 
         # ── Step 4: Rule engines ──────────────────────────────────────────────────
         # Facial and Gaze are fully stateless and mutually independent — run in parallel.
@@ -679,11 +696,11 @@ class VideoPipeline:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as rule_pool:
             facial_future = rule_pool.submit(
                 self._facial_rules.evaluate,
-                windows_by_speaker, baselines, session_id, meeting_type, _vq,
+                rule_windows, baselines, session_id, meeting_type, _vq,
             )
             gaze_future = rule_pool.submit(
                 self._gaze_rules.evaluate,
-                windows_by_speaker, baselines, session_id, meeting_type, _vq,
+                rule_windows, baselines, session_id, meeting_type, _vq,
             )
             facial_signals = facial_future.result()
             gaze_signals   = gaze_future.result()
@@ -704,7 +721,7 @@ class VideoPipeline:
                 )
 
         body_signals = self._body_rules.evaluate(
-            windows_by_speaker, baselines, session_id, meeting_type,
+            rule_windows, baselines, session_id, meeting_type,
             extra_signals=facial_signals + gaze_signals,
             video_quality=_vq,
         )
@@ -722,7 +739,10 @@ class VideoPipeline:
                         sig.setdefault("metadata", {})["body_cap_applied"] = True
                         sig["metadata"]["original_confidence"] = original
 
-        all_signals: list[dict] = facial_signals + gaze_signals + body_signals
+        # Thumbnail windows keep only the coarse cues a 70–90 px face supports.
+        all_signals: list[dict] = BaseVideoRuleEngine.apply_thumbnail_policy(
+            facial_signals + gaze_signals + body_signals
+        )
 
         # ── Step 4b: Interrogation-specific video rules ───────────────────────
         if meeting_type == "interrogation_video":
@@ -864,6 +884,19 @@ class VideoPipeline:
     # When both tracks have ArcFace embeddings, a tile match also needs this
     # cosine similarity — different people use the same tile at different times.
     GRID_CLUSTER_MIN_COS: float = 0.40
+
+    @staticmethod
+    def _behaviour_windows(windows_by_speaker: dict, embedded_tids: set) -> dict:
+        """
+        People whose behaviour may be analysed: everyone except those seen only
+        as screenshare thumbnails whose track never got an ArcFace embedding
+        (identity unconfirmed). Those keep presence_detected only.
+        """
+        return {
+            spk: wins for spk, wins in windows_by_speaker.items()
+            if not all(BaseVideoRuleEngine.is_thumbnail_window(w) for w in wins)
+            or any(getattr(w, "face_index", None) in embedded_tids for w in wins)
+        }
 
     @classmethod
     def _reindex_by_position(
