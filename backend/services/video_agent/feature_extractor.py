@@ -1043,8 +1043,9 @@ class WindowAggregator:
             wf.elbow_expansion_mean    = float(np.mean(expansions))
 
         # ── Hands ──────────────────────────────────────────────────────────────
+        touching = self._stable_touch(frames)
         wf.hands_detected_rate   = float(np.mean([f.hands_detected > 0 for f in frames]))
-        wf.hand_near_face_pct    = float(np.mean([f.hand_near_face    for f in frames]))
+        wf.hand_near_face_pct    = float(np.mean(touching))
         hand_vels = [f.hand_velocity for f in frames if f.hand_velocity > 0]
         if hand_vels:
             wf.hand_velocity_mean    = float(np.mean(hand_vels))
@@ -1055,7 +1056,9 @@ class WindowAggregator:
         total = len(frames)
         if total > 0:
             zone_counts: dict[str, int] = defaultdict(int)
-            for f in frames:
+            for f, touch in zip(frames, touching):
+                if not touch:
+                    continue
                 if f.hand_touch_zone:
                     zone_counts[f.hand_touch_zone] += 1
                 if f.hand_touch_zone_r:
@@ -1103,8 +1106,43 @@ class WindowAggregator:
             hits = [f.timestamp_ms for f in frames if shows(f)]
             if hits:
                 wf.event_spans[name] = (min(hits), max(hits))
+        # Touch timing follows the same stable-touch frames the rules count.
+        touch_ts = [f.timestamp_ms for f, t in zip(frames, touching) if t]
+        if touch_ts:
+            wf.event_spans["hand_near_face"] = (min(touch_ts), max(touch_ts))
+        else:
+            wf.event_spans.pop("hand_near_face", None)
 
         return wf
+
+    # A hand moving faster than this (normalised wrist velocity — same scale as
+    # BodyRuleEngine.GESTURE_SUPPRESS_VELOCITY) is gesturing, not resting on the face.
+    HAND_TOUCH_MAX_VELOCITY: float = 0.12
+
+    @classmethod
+    def _stable_touch(cls, frames: list[FrameFeatures]) -> list[bool]:
+        """
+        Per-frame self-touch, aligned with `frames`: the frame shows a hand at the
+        face (or a classified touch zone), the hand is nearly still, and a
+        neighbouring sampled frame shows the same — a gesture sweeping past the
+        face for one 200 ms frame is not a touch. O(n).
+        """
+        order = sorted(range(len(frames)), key=lambda i: frames[i].timestamp_ms)
+        raw = [False] * len(frames)
+        for i in order:
+            f = frames[i]
+            raw[i] = (
+                (f.hand_near_face or bool(f.hand_touch_zone or f.hand_touch_zone_r))
+                and f.hand_velocity <= cls.HAND_TOUCH_MAX_VELOCITY
+            )
+        stable = [False] * len(frames)
+        for pos, i in enumerate(order):
+            if not raw[i]:
+                continue
+            prev_ok = pos > 0 and raw[order[pos - 1]]
+            next_ok = pos + 1 < len(order) and raw[order[pos + 1]]
+            stable[i] = prev_ok or next_ok
+        return stable
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -5350,22 +5388,17 @@ class VideoFeatureExtractor:
             if len(pose_landmarks) > 24 else chest_y + shoulder_w
         )
 
+        # Crossed arms need the whole arm in view. On a webcam the elbows and
+        # often one wrist are cropped out and MediaPipe extrapolates them; a
+        # wrists-only judgement then read a hand on the chin as crossed arms.
         if len(pose_landmarks) <= _POSE_RIGHT_ELBOW:
-            return (
-                abs(lw.x - centre_x) < shoulder_w * 0.6 and
-                abs(rw.x - centre_x) < shoulder_w * 0.6 and
-                lw.x > centre_x and rw.x < centre_x and
-                chest_y < lw.y < hip_y and chest_y < rw.y < hip_y
-            )
-
+            return False
         le = pose_landmarks[_POSE_LEFT_ELBOW]
         re = pose_landmarks[_POSE_RIGHT_ELBOW]
-        # Elbows must be visible and at chest height — rules out wrists crossing
-        # during typing or hands-in-lap poses which also satisfy the wrist check.
-        elbows_visible = (
-            getattr(le, "visibility", 1.0) >= 0.4 and
-            getattr(re, "visibility", 1.0) >= 0.4
-        )
+        if getattr(le, "visibility", 0.0) < 0.5 or getattr(re, "visibility", 0.0) < 0.5:
+            return False
+        if not all(0.0 <= p.x <= 1.0 and 0.0 <= p.y <= 1.0 for p in (lw, rw, le, re)):
+            return False
         elbows_at_chest = chest_y < le.y < hip_y and chest_y < re.y < hip_y
 
         wrists_crossed = (
@@ -5374,9 +5407,6 @@ class VideoFeatureExtractor:
             lw.x > centre_x and rw.x < centre_x and
             chest_y < lw.y < hip_y and chest_y < rw.y < hip_y
         )
-
-        if not elbows_visible:
-            return wrists_crossed
         return wrists_crossed and elbows_at_chest
 
     @staticmethod
@@ -5694,15 +5724,22 @@ class VideoFeatureExtractor:
                     count += 1
         return count
 
-    @staticmethod
-    def _check_hand_near_face_single(hand_landmarks_list, face_landmarks) -> bool:
-        """
-        True if any hand landmark falls within the vertically-extended face bbox.
+    # MediaPipe hand landmarks of the five fingertips.
+    _FINGERTIPS: tuple[int, ...] = (4, 8, 12, 16, 20)
+    TOUCH_MIN_FINGERTIPS: int = 2
 
-        Uses face_h-based vertical padding so hands at the forehead (above the
-        face top) and chin/neck (below the face bottom) are captured.  Horizontal
-        padding is kept modest to avoid stealing hands from adjacent faces in a
-        multi-person grid.
+    @classmethod
+    def _check_hand_near_face_single(cls, hand_landmarks_list, face_landmarks) -> bool:
+        """
+        True if a hand is touching the face: at least TOUCH_MIN_FINGERTIPS
+        fingertips inside the face box.
+
+        Padding: 70% of face height above (forehead touches), only 25% below
+        the chin — 70% below reached the chest, so a hand gesturing in front of
+        the body counted as touching the face. Horizontal padding stays modest
+        to avoid stealing hands from adjacent faces in a multi-person grid.
+        Fingertips, not any landmark: a wrist or palm edge passing the chin is
+        not a touch.
         """
         fxs = [lm.x for lm in face_landmarks]
         fys = [lm.y for lm in face_landmarks]
@@ -5710,18 +5747,16 @@ class VideoFeatureExtractor:
         fy1, fy2 = min(fys), max(fys)
         face_w = fx2 - fx1
         face_h = fy2 - fy1
-        # Vertical: 70% of face height above/below — catches forehead + chin touches
-        v_pad = face_h * 0.70
-        # Horizontal: 25% of face width — enough for cheek touches, avoids neighbours
         h_pad = face_w * 0.25
         fx1 -= h_pad
         fx2 += h_pad
-        fy1 -= v_pad
-        fy2 += v_pad
+        fy1 -= face_h * 0.70
+        fy2 += face_h * 0.25
         for hand_lm in hand_landmarks_list:
-            for pt in hand_lm:
-                if fx1 <= pt.x <= fx2 and fy1 <= pt.y <= fy2:
-                    return True
+            tips = [hand_lm[i] for i in cls._FINGERTIPS if i < len(hand_lm)]
+            inside = sum(1 for pt in tips if fx1 <= pt.x <= fx2 and fy1 <= pt.y <= fy2)
+            if inside >= cls.TOUCH_MIN_FINGERTIPS:
+                return True
         return False
 
     @staticmethod

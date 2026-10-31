@@ -38,6 +38,9 @@ except ImportError:
 
 logger = logging.getLogger("nexus.backend.fusion")
 
+# Signal-graph edges kept per node in the stored report (display only).
+SIGNAL_GRAPH_EXPORT_EDGES_PER_NODE = 5
+
 
 class FusionAgentService(BaseAgentService):
     """
@@ -389,7 +392,8 @@ class FusionAgentService(BaseAgentService):
                     entities=entities,
                     video_signals=video_dicts,
                 )
-                graph_json = graph.to_json()
+                # Exported for the dashboard only — capped (19 MB uncapped on a 29-min call).
+                graph_json = graph.to_json(max_edges_per_node=SIGNAL_GRAPH_EXPORT_EDGES_PER_NODE)
                 key_paths = graph.get_key_paths(max_paths=5)
                 analytics = GraphAnalytics(graph)
                 graph_insights = analytics.compute_all(content_type=content_type)

@@ -30,18 +30,37 @@ _DEFAULT_FPS = 5.0
 _DEFAULT_WINDOW_FRAMES = 10
 
 
-def _count_zero_crossings(seq: list[float]) -> int:
+def _swing_reversals(
+    seq: list[float], ts: list[int], min_swing: float,
+) -> tuple[int, Optional[int], Optional[int]]:
     """
-    Count sign changes in a sequence (used for head nod/shake frequency).
-    DSA: single O(N) pass with sign comparison.
+    Direction reversals of a head-angle sequence that are real swings, not
+    landmark jitter: a reversal counts only once the angle has moved at least
+    `min_swing` degrees back from the last extreme (hysteresis / zig-zag).
+    Counting every velocity sign change made ±1–2° frame noise look like a nod
+    or a shake about equally often.
+
+    Returns (reversal_count, first_swing_start_ts, last_reversal_ts).
+    DSA: single O(N) pass.
     """
-    if len(seq) < 2:
-        return 0
-    crossings = 0
+    if len(seq) < 3:
+        return 0, None, None
+    times = ts if len(ts) == len(seq) else [None] * len(seq)
+    direction = 0                    # +1 rising, -1 falling, 0 = no swing yet
+    extreme = seq[0]
+    reversals, first_ts, last_ts = 0, None, None
     for i in range(1, len(seq)):
-        if seq[i - 1] * seq[i] < 0:
-            crossings += 1
-    return crossings
+        v = seq[i]
+        if direction == 0:
+            if abs(v - seq[0]) >= min_swing:          # first real swing
+                direction = 1 if v > seq[0] else -1
+                extreme, first_ts = v, times[0]
+        elif (v - extreme) * direction > 0:           # still moving the same way
+            extreme = v
+        elif abs(v - extreme) >= min_swing:           # swung back far enough
+            reversals += 1
+            direction, extreme, last_ts = -direction, v, times[i]
+    return reversals, first_ts, last_ts
 
 
 class PostureStateMachine:
@@ -91,17 +110,34 @@ class PostureStateMachine:
         best = max(scores, key=lambda k: scores[k])
         return "neutral" if scores[best] < 2 else best
 
+    # A state counts only after holding this many consecutive windows — a single
+    # 2 s window of "closed" (e.g. a hand passing the chest) is not a shift.
+    CONFIRM_WINDOWS = 2
+
     def __init__(self) -> None:
         self._history: list[tuple[int, str]] = []
+        self._confirmed: str = "neutral"
+        self._run_state: str = "neutral"
+        self._run_len: int = 0
+        self._run_start_ms: int = 0
 
     def update(self, timestamp_ms: int, state: str) -> Optional[dict]:
-        """Record new state; return a transition dict if the state changed meaningfully."""
+        """
+        Record new state; return a transition dict when a new non-neutral state
+        has held CONFIRM_WINDOWS consecutive windows and differs from the last
+        confirmed one. The transition is stamped at the new state's first window.
+        """
         self._history.append((timestamp_ms, state))
-        if len(self._history) < 2:
+        if state == self._run_state:
+            self._run_len += 1
+        else:
+            self._run_state, self._run_len, self._run_start_ms = state, 1, timestamp_ms
+        if self._run_len != self.CONFIRM_WINDOWS or state == "neutral":
             return None
-        prev_state = self._history[-2][1]
-        if prev_state == state or prev_state == "neutral" or state == "neutral":
+        prev_state, self._confirmed = self._confirmed, state
+        if prev_state == state or prev_state == "neutral":
             return None
+        timestamp_ms = self._run_start_ms
         labels = {
             ("open",     "closed"):    "closing_up",
             ("closed",   "open"):      "opening_up",
@@ -127,10 +163,13 @@ class BodyRuleEngine(BaseVideoRuleEngine):
 
     AGENT_NAME = "video"
 
-    # Head nod/shake
-    NOD_MIN_CROSSINGS    = 3      # ≥3 pitch direction reversals (1.5 nod cycles)
+    # Head nod/shake — Navarro 2008: ≥2 direction reversals = a nod/shake.
+    # A reversal counts only after a real swing (above landmark jitter of ~1–2°).
+    NOD_MIN_REVERSALS    = 2
+    NOD_MIN_SWING_DEG    = 3.0
     NOD_VELOCITY_MIN     = 15.0   # degrees/s peak pitch velocity for nod
-    SHAKE_MIN_CROSSINGS  = 3
+    SHAKE_MIN_REVERSALS  = 2
+    SHAKE_MIN_SWING_DEG  = 4.0    # yaw estimates are noisier than pitch
     SHAKE_VELOCITY_MIN   = 20.0   # degrees/s peak yaw velocity for shake
 
     # Posture
@@ -256,6 +295,9 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                         metadata={
                             "from_state": transition["from_state"],
                             "to_state":   transition["to_state"],
+                            # The shift began at the new state's first window.
+                            "event_start_ms": transition["timestamp_ms"],
+                            "event_end_ms":   w.window_end_ms,
                         },
                     ))
 
@@ -272,6 +314,13 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         return signals
 
     # ── BODY-HEAD-01: Head nod / shake ────────────────────────────────────────
+    @staticmethod
+    def _span_meta(t0: Optional[int], t1: Optional[int]) -> dict:
+        """metadata.event_start/end_ms for a gesture's first swing → last reversal."""
+        if t0 is None or t1 is None:
+            return {}
+        return {"event_start_ms": int(t0), "event_end_ms": int(max(t1, t0))}
+
     def _rule_head_gesture(
         self,
         w: WindowFeatures,
@@ -299,15 +348,17 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         pitch_vel = list(np.diff(w.head_pitch_seq) / dt_s)
         yaw_vel   = list(np.diff(w.head_yaw_seq) / dt_s)
 
-        pitch_crossings = _count_zero_crossings(pitch_vel)
-        yaw_crossings   = _count_zero_crossings(yaw_vel)
+        pitch_crossings, nod_t0, nod_t1 = _swing_reversals(
+            w.head_pitch_seq, ts, self.NOD_MIN_SWING_DEG)
+        yaw_crossings, shake_t0, shake_t1 = _swing_reversals(
+            w.head_yaw_seq, ts, self.SHAKE_MIN_SWING_DEG)
 
         peak_pitch_vel = max((abs(v) for v in pitch_vel), default=0.0)
         peak_yaw_vel   = max((abs(v) for v in yaw_vel), default=0.0)
 
-        nod_fires   = (pitch_crossings >= self.NOD_MIN_CROSSINGS
+        nod_fires   = (pitch_crossings >= self.NOD_MIN_REVERSALS
                        and peak_pitch_vel >= self.NOD_VELOCITY_MIN)
-        shake_fires = (yaw_crossings >= self.SHAKE_MIN_CROSSINGS
+        shake_fires = (yaw_crossings >= self.SHAKE_MIN_REVERSALS
                        and peak_yaw_vel >= self.SHAKE_VELOCITY_MIN)
 
         # ── Mutual exclusion: a person cannot agree AND disagree simultaneously ──
@@ -336,6 +387,7 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                     "pitch_crossings": pitch_crossings,
                     "peak_pitch_velocity_dps": round(peak_pitch_vel, 2),
                     "frequency_hz": round(freq, 3),
+                    **self._span_meta(nod_t0, nod_t1),
                 },
             ))
 
@@ -355,6 +407,7 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                     "yaw_crossings": yaw_crossings,
                     "peak_yaw_velocity_dps": round(peak_yaw_vel, 2),
                     "frequency_hz": round(freq, 3),
+                    **self._span_meta(shake_t0, shake_t1),
                 },
             ))
 

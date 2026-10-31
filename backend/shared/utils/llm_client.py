@@ -28,6 +28,7 @@ Usage:
         max_tokens=1000,
     )
 """
+import asyncio
 import os
 import logging
 from typing import Optional
@@ -275,6 +276,7 @@ async def acomplete(
     temperature: float = 0.3,
     model: Optional[str] = None,
     json_response: bool = False,
+    timeout: Optional[float] = None,
 ) -> str:
     """
     Async LLM call routed purely by model name.
@@ -288,16 +290,18 @@ async def acomplete(
     json_response: when True, enables provider-native JSON mode (OpenAI
     response_format=json_object, Ollama format=json) to guarantee the
     model returns valid JSON instead of prose.
+
+    timeout: seconds; raises asyncio.TimeoutError when exceeded (None = no limit).
     """
     if model is None:
         model = os.getenv("DEFAULT_LLM_MODEL", "gpt-4o")
 
-    if model.startswith("gpt-") or model.startswith("o1") or model.startswith("o3"):
-        return await _acomplete_openai(system_prompt, user_prompt, max_tokens, temperature, model=model, json_response=json_response)
-    elif any(model.startswith(p) for p in ("glm-", "llama", "mistral", "qwen")):
-        return await _acomplete_ollama(system_prompt, user_prompt, max_tokens, temperature, model=model, json_response=json_response)
+    if any(model.startswith(p) for p in ("glm-", "llama", "mistral", "qwen")):
+        call = _acomplete_ollama(system_prompt, user_prompt, max_tokens, temperature, model=model, json_response=json_response)
     else:
-        return await _acomplete_openai(system_prompt, user_prompt, max_tokens, temperature, model=model, json_response=json_response)
+        # "gpt-*" / "o1*" / "o3*" and anything unrecognised → OpenAI (safe default)
+        call = _acomplete_openai(system_prompt, user_prompt, max_tokens, temperature, model=model, json_response=json_response)
+    return await (asyncio.wait_for(call, timeout) if timeout else call)
 
 
 async def _acomplete_anthropic(

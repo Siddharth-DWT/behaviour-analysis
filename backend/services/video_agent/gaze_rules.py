@@ -75,6 +75,23 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         logger.info(f"[{session_id}] GazeRuleEngine: {len(signals)} signals")
         return signals
 
+    # Eye-aspect-ratio blinks need crisp eyelids; on soft video (sharpness at or
+    # below FACE_SHARP_VAR_SOFT → sharpness_norm 0) EAR noise produced a 0 bpm
+    # baseline and dozens of meaningless blink anomalies.
+    BLINK_MIN_SHARPNESS: float = 0.05
+
+    @classmethod
+    def blink_reliable(cls, video_quality: Optional[object]) -> bool:
+        if video_quality is None:
+            return True
+        ok = getattr(video_quality, "sharpness_norm", 0.5) >= cls.BLINK_MIN_SHARPNESS
+        if not ok:
+            logger.info(
+                "Blink rules skipped: video too soft (sharpness_norm=%.2f)",
+                getattr(video_quality, "sharpness_norm", 0.0),
+            )
+        return ok
+
     # ── GAZE-DIR-01 + GAZE-BLINK-01 + GAZE-ATT-01 ────────────────────────────
     def _per_window_rules(
         self,
@@ -85,6 +102,7 @@ class GazeRuleEngine(BaseVideoRuleEngine):
     ) -> list[dict]:
         """`windows` must be sorted by window_start_ms (evaluate() sorts them)."""
         signals: list[dict] = []
+        blink_ok = self.blink_reliable(video_quality)
         # Rolling blink window: two pointers over the sorted windows → O(W).
         left = 0
         for right, w in enumerate(windows):
@@ -106,12 +124,14 @@ class GazeRuleEngine(BaseVideoRuleEngine):
 
             window_signals: list[dict] = []
             window_signals += self._rule_gaze_direction(w, bl, speaker_id, conf_mult)
-            if rolling_bpm is not None:
+            if blink_ok and rolling_bpm is not None:
                 window_signals += self._rule_blink_rate(w, bl, speaker_id, conf_mult, rolling_bpm)
-            window_signals += self._rule_attention(
-                w, bl, speaker_id, conf_mult,
-                rolling_bpm if rolling_bpm is not None else w.blink_rate_bpm,
+            # On soft video the blink term is held neutral (rate = baseline).
+            attention_bpm = (
+                (rolling_bpm if rolling_bpm is not None else w.blink_rate_bpm)
+                if blink_ok else max(bl.blink_rate_bpm, 15.0)
             )
+            window_signals += self._rule_attention(w, bl, speaker_id, conf_mult, attention_bpm)
 
             signals += [s for s in window_signals if s is not None]
 

@@ -9,6 +9,7 @@ Not a database — built per session at analysis time and serialised to JSON
 for the dashboard to render.
 """
 import logging
+from collections import defaultdict
 from typing import Optional
 
 logger = logging.getLogger("nexus.fusion.graph")
@@ -177,18 +178,41 @@ class SignalGraph:
         paths.sort(key=lambda p: p["score"], reverse=True)
         return paths[:max_paths]
 
-    def to_json(self) -> dict:
-        """Export graph as JSON for the dashboard."""
+    def to_json(self, max_edges_per_node: Optional[int] = None) -> dict:
+        """
+        Export graph as JSON for the dashboard.
+
+        max_edges_per_node: keep an edge only if it is among the `k` strongest
+        edges of its source or of its target. Co-occurrence edges grow
+        quadratically (193k edges / 17 MB on a 29-min call); the export is for
+        display — analytics and key paths run on the full in-memory graph.
+        stats always describe the full graph; exported_edge_count says how many
+        were sent.
+        """
+        edges = self.edges if not max_edges_per_node else self._strongest_edges(max_edges_per_node)
         return {
             "nodes": list(self.nodes.values()),
-            "edges": self.edges,
+            "edges": edges,
             "stats": {
                 "node_count": len(self.nodes),
                 "edge_count": len(self.edges),
+                "exported_edge_count": len(edges),
                 "node_types": self._count_by("type"),
                 "edge_types": self._count_edge_types(),
             },
         }
+
+    def _strongest_edges(self, k: int) -> list[dict]:
+        """Union of each node's top-k incident edges by weight. O(E log E)."""
+        incident: dict[str, list[int]] = defaultdict(list)
+        for i, e in enumerate(self.edges):
+            incident[e["source"]].append(i)
+            incident[e["target"]].append(i)
+        keep: set[int] = set()
+        for idxs in incident.values():
+            idxs.sort(key=lambda i: self.edges[i].get("weight", 0.0), reverse=True)
+            keep.update(idxs[:k])
+        return [self.edges[i] for i in sorted(keep)]
 
     # ──────────────────────────────────────────────
     # Node builders
