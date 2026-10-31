@@ -101,6 +101,37 @@ def test_split_parts_merge_into_the_right_people():
     assert canonical[7] == 0 and canonical[50] == 1
 
 
+def _sid_tracks(sim):
+    """Session 6d6060ec: full-screen Siddharth (Face_65) vs his screenshare thumbnail (Face_83)."""
+    full = np.eye(512)[1]
+    thumb = sim * full + np.sqrt(1 - sim ** 2) * np.eye(512)[2]
+    return dict(
+        track_embeddings={65: full, 83: thumb},
+        threshold=0.40,
+        frame_counts={65: 900, 83: 2200},                 # the thumbnail has MORE frames
+        track_face_heights={65: 0.298, 83: 0.059},
+        track_centroids={65: (0.50, 0.50), 83: (0.90, 0.15)},
+        merge_guard_h=0.0509,
+    )
+
+
+def test_thumbnail_merges_with_the_same_person_full_screen():
+    merge = VideoFeatureExtractor._merge_tracks_by_embedding
+    assert merge(**_sid_tracks(0.765))[83] == 83                       # old behaviour: 0.80 cross-tile bar
+    out = merge(**_sid_tracks(0.765), thumbnail_tids={83})
+    assert out[83] == 65 and out[65] == 65                              # full-size track anchors
+
+
+def test_thumbnail_of_a_different_person_stays_separate():
+    out = VideoFeatureExtractor._merge_tracks_by_embedding(**_sid_tracks(0.05), thumbnail_tids={83})
+    assert out[83] == 83
+
+
+def test_non_thumbnail_pairs_keep_the_cross_tile_guard():
+    out = VideoFeatureExtractor._merge_tracks_by_embedding(**_sid_tracks(0.765), thumbnail_tids=set())
+    assert out[83] == 83
+
+
 def test_reset_references_keeps_recorded_swaps():
     verifier = IdentityVerifier(None)
     verifier._swap_events.append(object())

@@ -679,7 +679,11 @@ class AnalysisPipeline:
                 # Persisted video rows above stay Face_N (dashboard overlay keys).
                 fusion_video = _rekey_video_for_fusion(video_signals, locked_face_to_speaker)
                 all_voice_side += [_to_fusion_input(s, "video") for s in fusion_video]
-                video_summary_for_fusion = _build_video_summary(fusion_video)
+                presence = [
+                    {**s, "speaker_id": locked_face_to_speaker.get(s.get("speaker_id", ""), s.get("speaker_id"))}
+                    for s in video_signals if s.get("signal_type") == "presence_detected"
+                ]
+                video_summary_for_fusion = _build_video_summary(fusion_video, presence)
 
             # Build confirmed speaker name map from registry for the narrative LLM
             speaker_names: dict[str, str] = {
@@ -1337,8 +1341,34 @@ def _rekey_video_for_fusion(
     return out
 
 
-def _build_video_summary(video_signals: list[dict]) -> dict:
-    """Aggregate raw video signals into a per-speaker summary dict for Fusion LLM context."""
+# A "dominant facial emotion" for the report needs confident readings: 18
+# windows of "angry" at 0.20 confidence (below what the dashboard shows) made the
+# report call a neutral, thinking face "angry".
+EMOTION_MIN_CONFIDENCE = 0.35
+EMOTION_MIN_WINDOWS = 3
+EMOTION_MIN_SHARE = 0.30          # of the person's confident emotion readings
+# Presence windows closer than this are one on-camera stretch in the report.
+ON_CAMERA_GAP_MS = 10_000
+
+
+def _on_camera_ranges(presence: list[dict]) -> tuple[list[tuple[int, int]], int]:
+    """Merged on-camera stretches (ms) and total on-camera seconds from presence windows."""
+    spans = sorted((int(s.get("window_start_ms", 0)), int(s.get("window_end_ms", 0))) for s in presence)
+    merged: list[list[int]] = []
+    for a, b in spans:
+        if merged and a - merged[-1][1] <= ON_CAMERA_GAP_MS:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return [(a, b) for a, b in merged], sum(b - a for a, b in spans) // 1000
+
+
+def _build_video_summary(video_signals: list[dict], presence_signals: Optional[list[dict]] = None) -> dict:
+    """
+    Aggregate raw video signals into a per-speaker summary dict for Fusion LLM context.
+    presence_signals (keyed like video_signals) add when each person was on camera,
+    so the report never cites facial evidence for a time they were not visible.
+    """
     per_speaker: dict = defaultdict(lambda: {
         "emotions": [], "facial_stress": [], "facial_engagement": [],
         "gaze_on_screen": [], "blink_anomalies": 0, "head_nods": 0,
@@ -1382,12 +1412,21 @@ def _build_video_summary(video_signals: list[dict]) -> dict:
     def _avg(lst: list) -> Optional[float]:
         return round(sum(lst) / len(lst), 3) if lst else None
 
+    presence_by_spk: dict[str, list[dict]] = defaultdict(list)
+    for s in presence_signals or []:
+        presence_by_spk[s.get("speaker_id") or "unknown"].append(s)
+
     summary: dict = {}
     for spk, data in per_speaker.items():
-        emotion_counts = Counter(e for e, _ in data["emotions"])
-        dominant_emotion = emotion_counts.most_common(1)[0][0] if emotion_counts else None
+        confident = [(e, c) for e, c in data["emotions"] if (c or 0) >= EMOTION_MIN_CONFIDENCE]
+        emotion_counts = Counter(e for e, _ in confident)
+        dominant_emotion = None
+        if emotion_counts:
+            top, n = emotion_counts.most_common(1)[0]
+            if n >= EMOTION_MIN_WINDOWS and n / len(confident) >= EMOTION_MIN_SHARE:
+                dominant_emotion = top
         dominant_emotion_conf = (
-            max((c for e, c in data["emotions"] if e == dominant_emotion), default=0.0)
+            sum(c for e, c in confident if e == dominant_emotion) / emotion_counts[dominant_emotion]
             if dominant_emotion else 0.0
         )
         va_counts = Counter(vt for vt, _ in data["valence_arousal"])
@@ -1407,7 +1446,13 @@ def _build_video_summary(video_signals: list[dict]) -> dict:
             "avg_body_movement": _avg(data["body_movement"]),
             "posture_changes": data["posture_changes"],
             "hand_near_face_events": data["hand_near_face"],
+            "emotion_windows": len(data["emotions"]),
+            "confident_emotion_windows": len(confident),
         }
+        if spk in presence_by_spk:
+            ranges, seconds = _on_camera_ranges(presence_by_spk[spk])
+            summary[spk]["on_camera_ranges_ms"] = ranges
+            summary[spk]["on_camera_seconds"] = seconds
 
     return {"per_speaker": summary}
 

@@ -104,6 +104,7 @@ async def generate_session_narrative(
         video_summary=video_summary,
         transcript_segments=transcript_segments,
         speaker_names=speaker_names,
+        meeting_type=meeting_type,
     )
 
     is_interrogation = (meeting_type == "interrogation_video")
@@ -142,6 +143,15 @@ async def generate_session_narrative(
             )
             report = _parse_main_response(main_raw, speakers)
 
+        # The LLM sometimes profiles only one speaker; every speaker gets a section.
+        analyses = report.setdefault("speaker_analyses", {}) or {}
+        missing = [s for s in speakers if s not in analyses]
+        if missing:
+            fill = _rule_based_speaker_analyses(missing, voice_summary, language_summary, meeting_type)
+            for spk in missing:
+                analyses[spk] = {**fill[spk], "source": "rule_based"}
+            report["speaker_analyses"] = analyses
+            logger.info("Narrative: filled speaker_analyses for %s from rule-based profiles", missing)
         report["raw_response"] = main_raw
         return report
 
@@ -212,6 +222,72 @@ def _content_words(text: str) -> set[str]:
     return words - _STOP
 
 
+def _language_labels(meeting_type: str) -> tuple[str, str]:
+    """
+    Report wording for buying / objection phrases: the content type's display
+    names (client meetings say engagement phrases / concerns — both sides use
+    them, so 'buying signals' misdescribed the service provider).
+    """
+    try:
+        from shared.config.content_type_profile import ContentTypeProfile
+        profile = ContentTypeProfile(meeting_type)
+        return (profile.rename_signal("buying_signal").replace("_", " ") + "s",
+                profile.rename_signal("objection_signal").replace("_", " ") + "s")
+    except Exception:
+        return "buying signals", "objections"
+
+
+def _rule_based_speaker_analyses(
+    speakers: list[str], voice_summary: dict, language_summary: dict, meeting_type: str = "sales_call",
+) -> dict[str, dict]:
+    """
+    Deterministic per-speaker profile from the summaries — the whole section in
+    the no-LLM fallback, and the filler for any speaker the LLM leaves out.
+    """
+    buy_label, _ = _language_labels(meeting_type)
+    analyses: dict[str, dict] = {}
+    for speaker_id in speakers:
+        vs = voice_summary.get("per_speaker", {}).get(speaker_id, {})
+        ls = language_summary.get("per_speaker", {}).get(speaker_id, {})
+        profile_parts = []
+        if vs.get("max_stress", 0) > 0.60:
+            profile_parts.append(
+                f"Vocal stress peaked at {vs['max_stress']:.2f} during the session"
+            )
+        if ls.get("buying_signal_count", 0) > 0:
+            profile_parts.append(f"used {ls['buying_signal_count']} {buy_label}")
+        if ls.get("avg_power_score", 0.5) < 0.35:
+            profile_parts.append("used hedging/powerless language")
+        analyses[speaker_id] = {
+            "role": "",
+            "behavioral_profile": ". ".join(profile_parts) if profile_parts
+                else "No notable behavioral patterns detected.",
+            "voice_patterns": (
+                f"Avg stress {vs.get('avg_stress', 0):.2f}, "
+                f"{vs.get('total_fillers', 0)} fillers, "
+                f"{vs.get('pitch_elevation_events', 0)} pitch elevation events."
+            ) if vs else "",
+            "body_language": "",
+            "key_moments": [],
+        }
+    return analyses
+
+
+def _mmss(ms: int) -> str:
+    m, s = divmod(int(ms) // 1000, 60)
+    return f"{m}:{s:02d}"
+
+
+def _on_camera_text(vid: dict) -> str:
+    """'0:05–9:57, 28:24–29:00 (10.6 min)' or 'not tracked' for the report context."""
+    ranges = vid.get("on_camera_ranges_ms")
+    if not ranges:
+        return "not tracked"
+    spans = ", ".join(f"{_mmss(a)}–{_mmss(b)}" for a, b in ranges[:8])
+    more = f" (+{len(ranges) - 8} more)" if len(ranges) > 8 else ""
+    return f"{spans}{more} ({vid.get('on_camera_seconds', 0) / 60:.1f} min)"
+
+
 def _build_context(
     session_id: str,
     duration_seconds: float,
@@ -226,9 +302,11 @@ def _build_context(
     video_summary: Optional[dict] = None,
     transcript_segments: Optional[list[dict]] = None,
     speaker_names: Optional[dict] = None,
+    meeting_type: str = "sales_call",
 ) -> str:
     """Build a structured text context block for the LLM."""
     entities = entities or {}
+    buy_label, objection_label = _language_labels(meeting_type)
     # name_map: Speaker_N → confirmed real name from registry (populated when available)
     name_map: dict[str, str] = {
         k: v for k, v in (speaker_names or {}).items()
@@ -313,11 +391,19 @@ def _build_context(
         lines.append("\n=== VIDEO ANALYSIS (Facial · Gaze · Body) ===")
         for speaker_id, data in video_summary["per_speaker"].items():
             lines.append(f"\n[{_display(speaker_id, name_map)}]")
+            lines.append(f"  On camera: {_on_camera_text(data)}")
             if data.get("dominant_emotion"):
                 conf = data.get("dominant_emotion_confidence", 0)
                 lines.append(
                     f"  Dominant facial emotion: {data['dominant_emotion']} "
-                    f"(confidence={conf:.2f})"
+                    f"(avg confidence={conf:.2f}, from {data.get('confident_emotion_windows', 0)} "
+                    f"confident of {data.get('emotion_windows', 0)} emotion readings)"
+                )
+            else:
+                lines.append(
+                    "  Dominant facial emotion: unclear — no consistent confident reading "
+                    f"({data.get('confident_emotion_windows', 0)} confident of "
+                    f"{data.get('emotion_windows', 0)} readings)"
                 )
             if data.get("dominant_valence"):
                 lines.append(f"  Valence/arousal: {data['dominant_valence']}")
@@ -622,20 +708,31 @@ def _build_context(
 
         ls = language_summary.get("per_speaker", {}).get(speaker_id, {})
         if ls:
+            spk_objections = [o for o in entities.get("objections", []) if o.get("speaker") == speaker_id]
+            resolved = sum(1 for o in spk_objections if o.get("resolved"))
             lines.append(
                 f"  LANGUAGE: sentiment_avg={ls.get('avg_sentiment', 0):.2f}, "
                 f"power={ls.get('avg_power_score', 0.5):.2f}, "
-                f"buying_signals={ls.get('buying_signal_count', 0)}, "
-                f"objections={ls.get('objection_count', 0)}"
+                f"{buy_label}={ls.get('buying_signal_count', 0)}, "
+                f"{objection_label} (keyword matches)={ls.get('objection_count', 0)}, "
+                f"extracted objections={len(spk_objections)} (resolved {resolved})"
             )
 
         vid = (video_summary or {}).get("per_speaker", {}).get(speaker_id, {})
         if vid:
+            emotion = vid.get("dominant_emotion")
+            emotion_text = (
+                f"{emotion} (confidence {vid.get('dominant_emotion_confidence') or 0:.2f})"
+                if emotion else "unclear"
+            )
+            lines.append(f"  ON CAMERA: {_on_camera_text(vid)}")
             lines.append(
-                f"  FACE: emotion={vid.get('dominant_emotion', '?')}, "
+                f"  FACE: emotion={emotion_text}, "
                 f"stress={(vid.get('avg_facial_stress') or 0):.2f}, "
                 f"engagement={(vid.get('avg_facial_engagement') or 0):.2f}"
             )
+        else:
+            lines.append("  ON CAMERA: not tracked — no facial or body-language evidence for this speaker")
             lines.append(
                 f"  GAZE: on_screen={(vid.get('avg_gaze_on_screen_pct') or 0):.0%}, "
                 f"breaks={vid.get('gaze_breaks', 0)}, "
@@ -830,7 +927,17 @@ def _build_main_prompt(context: str, meeting_type: str) -> tuple[str, str]:
         "3. action_items: List every commitment, task, or follow-up mentioned. Group by assignee "
         "(the person responsible). Include deadline if mentioned, timestamp of when it was agreed, "
         "and brief context. Extract from both explicit commitments ('I will send the report') and "
-        "implicit ones ('We should schedule a follow-up' — assign to whoever said it)."
+        "implicit ones ('We should schedule a follow-up' — assign to whoever said it). "
+        "EVIDENCE RULES: "
+        "(a) Cite facial, gaze, or body-language evidence for a speaker only at times inside that "
+        "speaker's ON CAMERA ranges; outside them, describe that speaker from voice and language only. "
+        "(b) When a speaker's facial emotion is 'unclear', do not attribute any emotion to their face. "
+        "(c) An objection listed as resolved in EXTRACTED ENTITIES must not be described as unresolved; "
+        "keyword-matched concerns are possible concerns, not confirmed objections. "
+        "(d) Compare speakers only on the numbers given (e.g. stress_avg); do not call one speaker "
+        "more stressed when the averages are about the same. "
+        "(e) speaker_analyses must contain an entry for EVERY speaker in the CROSS-MODAL SPEAKER "
+        "PROFILES, even when evidence is thin — say so rather than omitting the speaker."
     )
 
     # ── Content-type isolation instructions ──────────────────────────────────
@@ -1372,33 +1479,9 @@ def _fallback_narrative(
         })
 
     # ── Build speaker_analyses from per-speaker summaries ────────────────────
-    speaker_analyses: dict[str, dict] = {}
-    for speaker_id in speakers:
-        vs = voice_summary.get("per_speaker", {}).get(speaker_id, {})
-        ls = language_summary.get("per_speaker", {}).get(speaker_id, {})
-        profile_parts = []
-        if vs.get("max_stress", 0) > 0.60:
-            profile_parts.append(
-                f"Vocal stress peaked at {vs['max_stress']:.2f} during the session"
-            )
-        if ls.get("buying_signal_count", 0) > 0:
-            profile_parts.append(
-                f"showed {ls['buying_signal_count']} buying signal(s)"
-            )
-        if ls.get("avg_power_score", 0.5) < 0.35:
-            profile_parts.append("used hedging/powerless language")
-        speaker_analyses[speaker_id] = {
-            "role": "",
-            "behavioral_profile": ". ".join(profile_parts) if profile_parts
-                else "No notable behavioral patterns detected.",
-            "voice_patterns": (
-                f"Avg stress {vs.get('avg_stress', 0):.2f}, "
-                f"{vs.get('total_fillers', 0)} fillers, "
-                f"{vs.get('pitch_elevation_events', 0)} pitch elevation events."
-            ) if vs else "",
-            "body_language": "",
-            "key_moments": [],
-        }
+    speaker_analyses = _rule_based_speaker_analyses(
+        speakers, voice_summary, language_summary, meeting_type,
+    )
 
     # ── Build general_summary ─────────────────────────────────────────────────
     general_summary: list[str] = []

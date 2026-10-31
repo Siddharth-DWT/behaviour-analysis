@@ -623,6 +623,21 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
     description: 'Behavioral signs of fatigue increasing — slower speech, less expression, more pauses',
     icon: '🔋', color: '#F59E0B', category: 'pattern', priority: 2,
   },
+  'behavioral_shift': {
+    label: 'Behaviour Shift',
+    description: 'A clear change in how this person behaves part-way through the session — compare before and after this point',
+    icon: '🔀', color: '#F59E0B', category: 'pattern', priority: 2,
+  },
+  'rapport_evolution:rapport_strengthening': {
+    label: 'Rapport Growing',
+    description: 'Rapport indicators rose from the start to the end of the session',
+    icon: '📈', color: '#10B981', category: 'pattern', priority: 2,
+  },
+  'rapport_evolution:rapport_declining': {
+    label: 'Rapport Fading',
+    description: 'Rapport indicators fell from the start to the end of the session',
+    icon: '📉', color: '#EF4444', category: 'pattern', priority: 2,
+  },
   'stress_recovery': {
     label: 'Good Recovery',
     description: 'Recovered quickly from stress spikes — resilient under pressure',

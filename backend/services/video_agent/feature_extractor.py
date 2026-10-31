@@ -4590,9 +4590,16 @@ class VideoFeatureExtractor:
 
         # Frame counts per track — dominant tracks anchor the merge
         frame_counts: dict[int, int] = {}
+        thumb_counts: dict[int, int] = {}
         for ff in frames:
             if ff.face_detected and ff.face_index != UNTRACKED_FACE_INDEX:
                 frame_counts[ff.face_index] = frame_counts.get(ff.face_index, 0) + 1
+                if ff.thumbnail:
+                    thumb_counts[ff.face_index] = thumb_counts.get(ff.face_index, 0) + 1
+        # Tracks seen mostly as a screenshare thumbnail.
+        thumbnail_tids: set[int] = {
+            tid for tid, n in thumb_counts.items() if n * 2 > frame_counts.get(tid, 0)
+        }
 
         # Track time ranges for cross-shot re-identification
         for ff in frames:
@@ -4684,6 +4691,7 @@ class VideoFeatureExtractor:
                             track_first_ms=_track_first_ms,
                             track_last_ms=_track_last_ms,
                             merge_guard_h=_vq.merge_guard_h,
+                            thumbnail_tids=thumbnail_tids,
                         )
                         if _cut_timestamps:
                             canonical = self._cross_shot_merge(
@@ -5840,6 +5848,7 @@ class VideoFeatureExtractor:
         track_first_ms: dict[int, float] | None = None,
         track_last_ms: dict[int, float] | None = None,
         merge_guard_h: float = 0.07,
+        thumbnail_tids: set[int] | None = None,
     ) -> dict[int, int]:
         """
         Merge CentroidTracker track_ids that belong to the same physical person.
@@ -5862,6 +5871,14 @@ class VideoFeatureExtractor:
         _effective_thresh lowers the floor by up to 0.05 so same-person profile
         pairs can merge when embedding noise is from pose, not identity mismatch.
 
+        Screenshare thumbnails (thumbnail_tids): a sidebar tile always sits at
+        a screen corner, so position says nothing about whose face it is — the
+        cross-tile position guard is skipped for any pair involving one, and
+        full-size tracks anchor first (a thumbnail track with more frames used
+        to become the canonical, and every full-size track of the same person
+        then failed the 0.80 cross-tile bar against it). Pairs without a
+        thumbnail track are handled exactly as before.
+
         Returns {track_id: canonical_track_id} for ALL input track_ids.
         Tracks that match nothing keep their own ID as canonical.
         """
@@ -5871,6 +5888,7 @@ class VideoFeatureExtractor:
         canonical: dict[int, int] = {}
         canon_embs: dict[int, "np.ndarray"] = {}
 
+        thumbs = thumbnail_tids or set()
         counts = frame_counts or {}
         face_hs = track_face_heights or {}
         centroids = track_centroids or {}
@@ -5902,7 +5920,8 @@ class VideoFeatureExtractor:
                 # in adjacent grid tiles with similar face embeddings were merged.
                 # Tile position is definitive identity in grid layouts — different
                 # tiles, different people unless ArcFace is near-certain (≥0.80).
-                if centroids:
+                # Not for screenshare thumbnails (always at a corner).
+                if centroids and tid_a not in thumbs and tid_b not in thumbs:
                     ca = centroids.get(tid_a)
                     cb = centroids.get(tid_b)
                     if ca and cb:
@@ -5934,8 +5953,9 @@ class VideoFeatureExtractor:
             return floor
 
         # Dominant tracks (most frames) become canonical anchors first so that
-        # fragment tracks are always merged into the best-quality embedding.
-        for tid in sorted(track_embeddings.keys(), key=lambda t: counts.get(t, 0), reverse=True):
+        # fragment tracks are always merged into the best-quality embedding;
+        # full-size tracks always come before screenshare thumbnails.
+        for tid in sorted(track_embeddings.keys(), key=lambda t: (t in thumbs, -counts.get(t, 0))):
             emb = track_embeddings[tid]
             matched_canon: int | None = None
             best_sim = 0.0
