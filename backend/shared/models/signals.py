@@ -31,7 +31,8 @@ class Signal(BaseModel):
 @dataclass
 class SpeakerBaseline:
     """
-    Per-speaker acoustic baseline computed from the first N feature windows.
+    Per-speaker acoustic baseline — typical value and spread per feature, from
+    all of the speaker's windows (uploads) or the first N windows (live).
     All rule engine detections operate as deviations from these values.
     Implements VOICE-CAL-01.
     """
@@ -56,6 +57,20 @@ class SpeakerBaseline:
     # Behavioural
     filler_rate_pct: float = 0.0    # Fillers per 100 words
     pause_ratio_pct: float = 0.0    # Fraction of window in silence
+
+    # Spread of each feature across the speaker's windows (robust σ: 1.4826·MAD
+    # for continuous features, plain σ for sparse counts). Rules judge a window
+    # in units of the speaker's own variability; 0 = unknown (rules fall back
+    # to a typical coefficient of variation).
+    f0_variance_std: float = 0.0
+    speech_rate_std: float = 0.0
+    energy_rms_std: float = 0.0
+    energy_range_std: float = 0.0
+    jitter_std: float = 0.0
+    shimmer_std: float = 0.0
+    hnr_std: float = 0.0
+    filler_rate_std: float = 0.0
+    pause_ratio_std: float = 0.0
 
     # Calibration metadata
     speech_seconds: float = 0.0     # Total speech used to build baseline

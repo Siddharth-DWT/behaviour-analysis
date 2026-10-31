@@ -29,6 +29,7 @@ Rules implemented:
   VOICE-TALK-01:  Talk time ratio (session level)
 """
 import logging
+import math
 from typing import Optional
 
 from shared.models.signals import Signal, SpeakerBaseline
@@ -308,6 +309,74 @@ class VoiceRuleEngine:
 
     PEAK_HALF_SPAN_MS = 250
 
+    # ── Speaker-relative deviation (z-score) ─────────────────────────────────
+    # Research % thresholds say how big a change matters; the z-score says
+    # whether this window is unusual FOR THIS SPEAKER. A cue counts only when
+    # both hold. Per-cue thresholds: Z_CUE for one cue inside a multi-cue
+    # profile (tone), Z_FLAG for a rule that fires on a single cue.
+    Z_CUE: float = 1.0
+    Z_FLAG: float = 1.5
+    # feature → (baseline mean attr, baseline spread attr, fallback CV when the
+    # spread is unknown — typical within-speaker variation of that feature)
+    _Z_FEATURES: dict[str, tuple[str, str, float]] = {
+        "f0_mean":                 ("f0_mean", "f0_std", 0.10),
+        "f0_variance":             ("f0_variance", "f0_variance_std", 0.60),
+        "speech_rate_wpm":         ("speech_rate_wpm", "speech_rate_std", 0.25),
+        "energy_rms_db":           ("energy_rms_db", "energy_rms_std", 0.10),
+        "energy_dynamic_range_db": ("energy_dynamic_range_db", "energy_range_std", 0.30),
+        "jitter_local_pct":        ("jitter_pct", "jitter_std", 0.40),
+        "shimmer_local_pct":       ("shimmer_pct", "shimmer_std", 0.40),
+        "hnr_db":                  ("hnr_db", "hnr_std", 0.15),
+        "filler_rate_pct":         ("filler_rate_pct", "filler_rate_std", 1.00),
+        "pause_ratio":             ("pause_ratio_pct", "pause_ratio_std", 0.50),
+    }
+    _PITCH_FEATURES = frozenset({"f0_mean", "f0_variance"})
+
+    def _unusable(self, f: dict, b: SpeakerBaseline, feature: str) -> bool:
+        """
+        True when the baseline lacks the feature, or for pitch features in an
+        octave-error window (f0 more than 2× / less than ½× the speaker's
+        typical pitch — a tracker error, not a real pitch change).
+        """
+        mean = getattr(b, self._Z_FEATURES[feature][0], 0.0) or 0.0
+        if mean == 0:
+            return True
+        if feature in self._PITCH_FEATURES and b.f0_mean > 0:
+            f0 = f.get("f0_mean", 0) or 0
+            return not (b.f0_mean / 2.0 <= f0 <= b.f0_mean * 2.0)
+        return False
+
+    def _z(self, f: dict, b: SpeakerBaseline, feature: str) -> float:
+        """
+        (window − baseline) / speaker spread — a measurement (stress composite).
+        Unknown spread falls back to a typical coefficient of variation.
+        0 when the feature is unusable.
+        """
+        if self._unusable(f, b, feature):
+            return 0.0
+        mean_attr, std_attr, cv = self._Z_FEATURES[feature]
+        mean = getattr(b, mean_attr)
+        x = f.get(feature, 0) or 0
+        std = getattr(b, std_attr, 0.0) or 0.0
+        if std > 1e-9:
+            return (x - mean) / std
+        return self.cal.compute_delta(x, mean) / cv
+
+    def _zg(self, f: dict, b: SpeakerBaseline, feature: str) -> float:
+        """
+        z-score for a GATE. When the speaker's spread is unknown (live opening,
+        a single window) the gate must not block — the research % threshold
+        alone decides — so this returns ±inf in the direction of the change.
+        0 when the feature is unusable (the gate then blocks).
+        """
+        if self._unusable(f, b, feature):
+            return 0.0
+        mean_attr, std_attr, _ = self._Z_FEATURES[feature]
+        if (getattr(b, std_attr, 0.0) or 0.0) > 1e-9:
+            return self._z(f, b, feature)
+        delta = self.cal.compute_delta(f.get(feature, 0) or 0, getattr(b, mean_attr))
+        return math.copysign(math.inf, delta) if delta else 0.0
+
     @classmethod
     def _around(cls, t_ms: Optional[int], lo: int, hi: int) -> tuple[Optional[int], Optional[int]]:
         """A short span centred on a peak instant, clipped to the window."""
@@ -335,26 +404,23 @@ class VoiceRuleEngine:
         """
         if b.f0_mean == 0:
             return None
-        
-        # Compute deltas
-        f0_delta = self.cal.compute_delta(f.get("f0_mean", 0), b.f0_mean)
-        jitter_delta = self.cal.compute_delta(f.get("jitter_local_pct", 0), b.jitter_pct) if b.jitter_pct > 0 else 0
-        rate_delta = self.cal.compute_delta(f.get("speech_rate_wpm", 0), b.speech_rate_wpm) if b.speech_rate_wpm > 0 else 0
-        filler_delta = self.cal.compute_delta(f.get("filler_rate_pct", 0), b.filler_rate_pct) if b.filler_rate_pct > 0 else 0
-        pause_delta = self.cal.compute_delta(f.get("pause_ratio", 0), b.pause_ratio_pct) if b.pause_ratio_pct > 0 else 0
-        hnr_delta = self.cal.compute_delta(f.get("hnr_db", 0), b.hnr_db) if b.hnr_db != 0 else 0
-        shimmer_delta = self.cal.compute_delta(f.get("shimmer_local_pct", 0), b.shimmer_pct) if b.shimmer_pct > 0 else 0
-        
-        # Normalise each to 0-1 (0 = no change, 1 = 2σ+ deviation)
+
+        # Speaker-relative deviations (z-scores)
+        z = {k: self._z(f, b, k) for k in (
+            "f0_mean", "jitter_local_pct", "speech_rate_wpm", "filler_rate_pct",
+            "pause_ratio", "hnr_db", "shimmer_local_pct",
+        )}
+
+        # Normalise each to 0-1 (0 = no change, 1 = 2σ+ deviation for this speaker)
         # Stress indicators: pitch UP, jitter UP, rate UP or DOWN, filler UP, pause UP, HNR DOWN, shimmer UP
         components = {
-            "f0_norm": self.cal.normalise_delta_to_01(max(f0_delta, 0), max_delta=0.30),         # Pitch rise
-            "jitter_norm": self.cal.normalise_delta_to_01(max(jitter_delta, 0), max_delta=0.50),  # Jitter increase
-            "rate_norm": self.cal.normalise_delta_to_01(abs(rate_delta), max_delta=0.40),          # Rate change (either direction)
-            "filler_norm": self.cal.normalise_delta_to_01(max(filler_delta, 0), max_delta=1.00),  # Filler increase
-            "pause_norm": self.cal.normalise_delta_to_01(max(pause_delta, 0), max_delta=0.50),    # Pause increase
-            "hnr_norm": self.cal.normalise_delta_to_01(max(-hnr_delta, 0), max_delta=0.30),       # HNR decrease (inverted)
-            "shimmer_norm": self.cal.normalise_delta_to_01(max(shimmer_delta, 0), max_delta=0.50), # Shimmer increase
+            "f0_norm": self.cal.normalise_delta_to_01(max(z["f0_mean"], 0), max_delta=2.0),            # Pitch rise
+            "jitter_norm": self.cal.normalise_delta_to_01(max(z["jitter_local_pct"], 0), max_delta=2.0),  # Jitter increase
+            "rate_norm": self.cal.normalise_delta_to_01(abs(z["speech_rate_wpm"]), max_delta=2.0),     # Rate change (either direction)
+            "filler_norm": self.cal.normalise_delta_to_01(max(z["filler_rate_pct"], 0), max_delta=2.0),  # Filler increase
+            "pause_norm": self.cal.normalise_delta_to_01(max(z["pause_ratio"], 0), max_delta=2.0),     # Pause increase
+            "hnr_norm": self.cal.normalise_delta_to_01(max(-z["hnr_db"], 0), max_delta=2.0),           # HNR decrease (inverted)
+            "shimmer_norm": self.cal.normalise_delta_to_01(max(z["shimmer_local_pct"], 0), max_delta=2.0),  # Shimmer increase
         }
         
         # Weighted composite (Veiga 2025: HNR raised to 0.10, filler lowered to 0.10)
@@ -408,10 +474,11 @@ class VoiceRuleEngine:
             # Zero-baseline speaker: use 3% normal floor (Bortfeld 2001 lower bound).
             delta = filler_rate / 3.0  # 3% filler rate = 100% delta
 
-        # Status based on delta
-        if delta > 0.50:  # 50% more fillers than baseline (or >0.5% absolute for zero-baseline)
+        # Status based on delta — and unusual for this speaker (z)
+        z = self._zg(f, b, "filler_rate_pct") if b.filler_rate_pct > 0 else delta / 1.0
+        if delta > 0.50 and z >= self.Z_FLAG:  # 50% more fillers than baseline (or >0.5% absolute for zero-baseline)
             status = "filler_spike"
-        elif delta > 0.25:
+        elif delta > 0.25 and z >= self.Z_CUE:
             status = "filler_elevated"
         else:
             status = "normal"
@@ -464,9 +531,10 @@ class VoiceRuleEngine:
             return None
         
         delta_pct = self.cal.compute_delta(f0_current, b.f0_mean) * 100
-        
+
         # Only flag elevations (stress indicator). Drops are separate (confidence/disengagement).
-        if delta_pct < mild_pct:
+        # Must also be unusual for this speaker (z) — and not a pitch-tracker octave error.
+        if delta_pct < mild_pct or self._zg(f, b, "f0_mean") < self.Z_FLAG:
             return None  # Within normal range, don't flag
         
         if delta_pct >= 20.0:
@@ -500,9 +568,9 @@ class VoiceRuleEngine:
             return None
         
         delta_pct = self.cal.compute_delta(wpm_current, b.speech_rate_wpm) * 100
-        
-        if abs(delta_pct) < anomaly_pct:
-            return None  # Within normal range
+
+        if abs(delta_pct) < anomaly_pct or abs(self._zg(f, b, "speech_rate_wpm")) < self.Z_FLAG:
+            return None  # Within normal range (or within this speaker's usual variation)
 
         if delta_pct > anomaly_pct:
             classification = "rate_elevated"
@@ -561,28 +629,32 @@ class VoiceRuleEngine:
         energy_delta = self.cal.compute_delta(f.get("energy_rms_db", 0), b.energy_rms_db) if b.energy_rms_db != 0 else 0
         jitter = f.get("jitter_local_pct", 0)
         filler_delta = self.cal.compute_delta(f.get("filler_rate_pct", 0), b.filler_rate_pct) if b.filler_rate_pct > 0 else 0
-        
+        zf0, zvar, zrate = self._zg(f, b, "f0_mean"), self._zg(f, b, "f0_variance"), self._zg(f, b, "speech_rate_wpm")
+        zen, zjit, zfill = self._zg(f, b, "energy_rms_db"), self._zg(f, b, "jitter_local_pct"), self._zg(f, b, "filler_rate_pct")
+
         # ── Score for NERVOUS ──
         nervous_score = 0.0
         nervous_evidence = {}
         
-        if f0_delta > 0.10:  # Pitch elevated > 10%
+        if f0_delta > 0.10 and zf0 >= self.Z_CUE:  # Pitch elevated > 10%
             nervous_score += 0.30
             nervous_evidence["pitch_elevated"] = round(f0_delta * 100, 1)
         
-        if f0_var_delta < -0.15:  # Pitch variance narrower (tight control)
+        if f0_var_delta < -0.15 and zvar <= -self.Z_CUE:  # Pitch variance narrower (tight control)
             nervous_score += 0.20
             nervous_evidence["pitch_range_narrowed"] = round(f0_var_delta * 100, 1)
         
-        if rate_delta > 0.10:  # Faster speech
+        if rate_delta > 0.10 and zrate >= self.Z_CUE:  # Faster speech
             nervous_score += 0.20
             nervous_evidence["rate_faster"] = round(rate_delta * 100, 1)
         
-        if jitter > 2.0:  # Elevated jitter
+        # Jitter relative to this speaker: compressed call audio routinely exceeds
+        # the old absolute 2% for everyone.
+        if zjit >= self.Z_CUE:  # Elevated jitter
             nervous_score += 0.15
             nervous_evidence["jitter_elevated"] = round(jitter, 2)
         
-        if filler_delta > 0.50:  # More fillers
+        if filler_delta > 0.50 and zfill >= self.Z_CUE:  # More fillers
             nervous_score += 0.15
             nervous_evidence["fillers_elevated"] = round(filler_delta * 100, 1)
         
@@ -594,11 +666,11 @@ class VoiceRuleEngine:
             confident_score += 0.20
             confident_evidence["pitch_stable_or_low"] = round(f0_delta * 100, 1)
         
-        if f0_var_delta > 0.15:  # Wider pitch variation (dynamic, expressive)
+        if f0_var_delta > 0.15 and zvar >= self.Z_CUE:  # Wider pitch variation (dynamic, expressive)
             confident_score += 0.20
             confident_evidence["pitch_range_wider"] = round(f0_var_delta * 100, 1)
         
-        if energy_delta > 0.10:  # Louder than baseline
+        if energy_delta > 0.10 and zen >= self.Z_CUE:  # Louder than baseline
             confident_score += 0.20
             confident_evidence["energy_above_baseline"] = round(energy_delta * 100, 1)
         
@@ -606,7 +678,7 @@ class VoiceRuleEngine:
             confident_score += 0.15
             confident_evidence["rate_controlled"] = round(rate_delta * 100, 1)
         
-        if jitter < 1.5:  # Clean phonation
+        if zjit <= 0.0:  # Clean phonation (at/below this speaker's usual jitter)
             confident_score += 0.15
             confident_evidence["voice_quality_clean"] = round(jitter, 2)
         
@@ -662,6 +734,7 @@ class VoiceRuleEngine:
         f0_var_delta = self.cal.compute_delta(f.get("f0_variance", 0), b.f0_variance) if b.f0_variance > 0 else 0
         rate_delta = self.cal.compute_delta(f.get("speech_rate_wpm", 0), b.speech_rate_wpm) if b.speech_rate_wpm > 0 else 0
         jitter = f.get("jitter_local_pct", 0)
+        zvar, zjit = self._zg(f, b, "f0_variance"), self._zg(f, b, "jitter_local_pct")
 
         score = 0.0
         evidence = {}
@@ -672,7 +745,7 @@ class VoiceRuleEngine:
             evidence["pitch_near_baseline"] = round(f0_delta * 100, 1)
 
         # F0 variance lower (smooth prosody)
-        if f0_var_delta < -0.10:
+        if f0_var_delta < -0.10 and zvar <= -0.5:
             score += 0.25
             evidence["pitch_variance_lower"] = round(f0_var_delta * 100, 1)
 
@@ -681,8 +754,8 @@ class VoiceRuleEngine:
             score += 0.25
             evidence["rate_unhurried"] = round(rate_delta * 100, 1)
 
-        # Clean phonation (low jitter)
-        if jitter < 1.5:
+        # Clean phonation (at/below this speaker's usual jitter)
+        if zjit <= 0.0:
             score += 0.20
             evidence["jitter_low"] = round(jitter, 2)
 
@@ -729,12 +802,12 @@ class VoiceRuleEngine:
         evidence = {}
 
         # F0 variance 30%+ below baseline
-        if f0_var_delta <= -0.30:
+        if f0_var_delta <= -0.30 and self._zg(f, b, "f0_variance") <= -self.Z_CUE:
             score += 0.35
             evidence["pitch_variance_flat"] = round(f0_var_delta * 100, 1)
 
         # Energy range 25%+ below baseline
-        if energy_range_delta <= -0.25:
+        if energy_range_delta <= -0.25 and self._zg(f, b, "energy_dynamic_range_db") <= -self.Z_CUE:
             score += 0.35
             evidence["energy_range_narrow"] = round(energy_range_delta * 100, 1)
 
@@ -780,22 +853,22 @@ class VoiceRuleEngine:
         evidence = {}
 
         # F0 20%+ above baseline
-        if f0_delta >= 0.20:
+        if f0_delta >= 0.20 and self._zg(f, b, "f0_mean") >= self.Z_FLAG:
             score += 0.25
             evidence["pitch_elevated"] = round(f0_delta * 100, 1)
 
         # F0 variance 25%+ above (wide, forceful)
-        if f0_var_delta >= 0.25:
+        if f0_var_delta >= 0.25 and self._zg(f, b, "f0_variance") >= self.Z_FLAG:
             score += 0.25
             evidence["pitch_variance_wide"] = round(f0_var_delta * 100, 1)
 
         # Energy 15%+ above baseline
-        if energy_delta >= 0.15:
+        if energy_delta >= 0.15 and self._zg(f, b, "energy_rms_db") >= self.Z_FLAG:
             score += 0.25
             evidence["energy_elevated"] = round(energy_delta * 100, 1)
 
         # Rate 15%+ above baseline
-        if rate_delta >= 0.15:
+        if rate_delta >= 0.15 and self._zg(f, b, "speech_rate_wpm") >= self.Z_FLAG:
             score += 0.25
             evidence["rate_fast"] = round(rate_delta * 100, 1)
 
@@ -839,24 +912,29 @@ class VoiceRuleEngine:
 
         score = 0.0
         evidence = {}
+        arousal_cues = 0   # pitch / variance / energy / rate — excitement needs at least two
 
         # F0 10%+ above baseline
-        if f0_delta >= 0.10:
+        if f0_delta >= 0.10 and self._zg(f, b, "f0_mean") >= self.Z_CUE:
+            arousal_cues += 1
             score += 0.20
             evidence["pitch_elevated"] = round(f0_delta * 100, 1)
 
         # F0 variance 20%+ above (wide, expressive — not narrow like nervous)
-        if f0_var_delta >= 0.20:
+        if f0_var_delta >= 0.20 and self._zg(f, b, "f0_variance") >= self.Z_CUE:
+            arousal_cues += 1
             score += 0.20
             evidence["pitch_variance_wide"] = round(f0_var_delta * 100, 1)
 
         # Energy 10%+ above
-        if energy_delta >= 0.10:
+        if energy_delta >= 0.10 and self._zg(f, b, "energy_rms_db") >= self.Z_CUE:
+            arousal_cues += 1
             score += 0.15
             evidence["energy_elevated"] = round(energy_delta * 100, 1)
 
         # Rate 10%+ above
-        if rate_delta >= 0.10:
+        if rate_delta >= 0.10 and self._zg(f, b, "speech_rate_wpm") >= self.Z_CUE:
+            arousal_cues += 1
             score += 0.15
             evidence["rate_fast"] = round(rate_delta * 100, 1)
 
@@ -865,12 +943,14 @@ class VoiceRuleEngine:
             score += 0.15
             evidence["hnr_maintained"] = round(hnr_delta * 100, 1)
 
-        # Jitter < 2.0% (voice quality intact)
-        if jitter < 2.0:
+        # Voice quality intact (jitter not above this speaker's usual)
+        if self._zg(f, b, "jitter_local_pct") < self.Z_CUE:
             score += 0.15
             evidence["jitter_controlled"] = round(jitter, 2)
 
-        if score < 0.50:
+        # HNR + jitter alone (normal voice quality) used to reach 0.50 with any
+        # single arousal cue; excitement needs a real arousal profile.
+        if score < 0.50 or arousal_cues < 2:
             return None
 
         return {
@@ -934,8 +1014,8 @@ class VoiceRuleEngine:
         f0_var_delta = self.cal.compute_delta(f.get("f0_variance", 0), b.f0_variance)
         f0_range = f.get("f0_range", 0)
 
-        # Must meet both: variance 40%+ below AND range < 30 Hz
-        if f0_var_delta > -0.40 or f0_range >= 30.0:
+        # Must meet both: variance 40%+ below AND range < 30 Hz — and be flat for this speaker
+        if f0_var_delta > -0.40 or f0_range >= 30.0 or self._zg(f, b, "f0_variance") > -self.Z_CUE:
             return None
 
         delta = abs(f0_var_delta)
@@ -984,8 +1064,8 @@ class VoiceRuleEngine:
 
         energy_delta_db = energy_current - b.energy_rms_db
 
-        # Only emit if outside ±6 dB (normal range produces no signal)
-        if abs(energy_delta_db) < 6.0:
+        # Only emit if outside ±6 dB and outside this speaker's usual range
+        if abs(energy_delta_db) < 6.0 or abs(self._zg(f, b, "energy_rms_db")) < self.Z_FLAG:
             return None
 
         evidence = {
@@ -1043,7 +1123,7 @@ class VoiceRuleEngine:
             return None
 
         delta_db = energy_db - b.energy_rms_db
-        if abs(delta_db) < 6.0:
+        if abs(delta_db) < 6.0 or abs(self._zg(f, b, "energy_rms_db")) < self.Z_FLAG:
             return None
 
         if delta_db >= 10.0:

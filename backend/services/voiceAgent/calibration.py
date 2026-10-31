@@ -8,9 +8,16 @@ Research basis:
   - Laukka et al. (2011): speaker adaptation dramatically improves emotion classification
   - All stress/emotion research uses within-subject comparisons, not absolute thresholds
 
-The calibration module uses the FIRST portion of features to establish
-a per-speaker baseline. All subsequent rule engine detections operate
-on DEVIATIONS from this baseline.
+Two baseline modes:
+  "session" (uploaded recordings) — median and robust spread over ALL of the
+      speaker's windows. The whole call is available, and the opening minute
+      (greetings, small talk) is quieter and slower than the rest of a meeting:
+      a first-90-s baseline made 80% of later windows read as aggressive /
+      nervous. With the session median a window is flagged only when it is
+      unusual for this speaker over the call.
+  "opening" (future live calls) — the first N windows, median-based.
+Rule detections are deviations from the baseline, judged in units of the
+speaker's own spread (z-scores) on top of the research % thresholds.
 """
 import numpy as np
 from typing import Optional
@@ -23,18 +30,34 @@ logger = logging.getLogger("nexus.voice.calibration")
 # How many feature windows to use for calibration
 # With 5s windows and 2.5s hop, 180s of speech ≈ 72 windows
 CALIBRATION_MIN_WINDOWS = 5    # Minimum windows needed
-CALIBRATION_TARGET_WINDOWS = 36  # ~90 seconds of speech at 2.5s hop
+CALIBRATION_TARGET_WINDOWS = 36  # ~90 seconds of speech at 2.5s hop ("opening" mode)
+MAD_TO_SIGMA = 1.4826            # MAD → σ for normally distributed data
+OCTAVE_RATIO = 2.0               # f0 > 2× or < ½× the median = pitch-tracker octave error
+
+
+def _robust(values: list[float]) -> tuple[float, float]:
+    """(median, 1.4826·MAD) — resistant to the outlier windows rules look for."""
+    if not values:
+        return 0.0, 0.0
+    arr = np.asarray(values, dtype=np.float64)
+    med = float(np.median(arr))
+    return med, float(MAD_TO_SIGMA * np.median(np.abs(arr - med)))
+
+
+def _sparse(values: list[float]) -> tuple[float, float]:
+    """(mean, σ) for count-like features that are 0 in most windows (median would be 0)."""
+    if not values:
+        return 0.0, 0.0
+    arr = np.asarray(values, dtype=np.float64)
+    return float(np.mean(arr)), float(np.std(arr))
 
 
 class CalibrationModule:
     """
-    Builds per-speaker baselines from initial feature windows.
-    
-    Uses first N windows (up to ~3 minutes of speech) to compute
-    mean and standard deviation for each acoustic feature.
-    All subsequent analysis is expressed as deviation from baseline.
+    Builds per-speaker baselines — the speaker's typical value and spread for
+    each acoustic feature. All analysis is expressed as deviation from it.
     """
-    
+
     def build_baseline(
         self,
         speaker_id: str,
@@ -42,24 +65,26 @@ class CalibrationModule:
         features_list: list[dict],
         max_windows: int = CALIBRATION_TARGET_WINDOWS,
         transcript_speech_sec: float = 0.0,
+        mode: str = "session",
     ) -> SpeakerBaseline:
         """
-        Build a baseline from the first N feature windows.
+        Build a speaker baseline.
 
         Args:
             speaker_id: Speaker identifier
             session_id: Session identifier
             features_list: List of feature dicts from VoiceFeatureExtractor
-            max_windows: How many windows to use for calibration
+            max_windows: Windows used in "opening" mode
             transcript_speech_sec: Total speaking time from transcript segments.
                 Used as a floor for speech_seconds so that calibration confidence
                 isn't penalised by short windows skipped during feature extraction.
+            mode: "session" — all windows (uploaded recordings);
+                  "opening" — first max_windows windows (live calls).
 
         Returns:
-            SpeakerBaseline with computed means, stds, and confidence
+            SpeakerBaseline with typical values, spreads and confidence
         """
-        # Use first max_windows features for calibration
-        cal_features = features_list[:max_windows]
+        cal_features = features_list if mode == "session" else features_list[:max_windows]
         
         if len(cal_features) == 0:
             logger.warning(f"No calibration data for {speaker_id}")
@@ -76,55 +101,54 @@ class CalibrationModule:
             # Continue below — use whatever data is available, confidence will be low
         
         baseline = SpeakerBaseline(speaker_id=speaker_id, session_id=session_id)
-        
+
         # ── Pitch baseline ──
-        f0_values = [f["f0_mean"] for f in cal_features if f.get("f0_mean", 0) > 0]
-        if f0_values:
-            baseline.f0_mean = float(np.mean(f0_values))
-            baseline.f0_std = float(np.std(f0_values))
-            baseline.f0_variance = float(np.mean([
-                f.get("f0_variance", 0) for f in cal_features if f.get("f0_variance", 0) > 0
-            ]))
-        
+        # Pitch-tracker octave errors (f0 doubled/halved) are dropped before the
+        # statistics; they produced "+339% pitch" windows.
+        voiced = [f for f in cal_features if f.get("f0_mean", 0) > 0]
+        if voiced:
+            f0_med = float(np.median([f["f0_mean"] for f in voiced]))
+            voiced = [
+                f for f in voiced
+                if f0_med / OCTAVE_RATIO <= f["f0_mean"] <= f0_med * OCTAVE_RATIO
+            ]
+            baseline.f0_mean, baseline.f0_std = _robust([f["f0_mean"] for f in voiced])
+            baseline.f0_variance, baseline.f0_variance_std = _robust(
+                [f["f0_variance"] for f in voiced if f.get("f0_variance", 0) > 0]
+            )
+
         # ── Speech rate baseline ──
-        rate_values = [f["speech_rate_wpm"] for f in cal_features if f.get("speech_rate_wpm", 0) > 30]
-        if rate_values:
-            baseline.speech_rate_wpm = float(np.mean(rate_values))
-        
+        baseline.speech_rate_wpm, baseline.speech_rate_std = _robust(
+            [f["speech_rate_wpm"] for f in cal_features if f.get("speech_rate_wpm", 0) > 30]
+        )
+
         # ── Energy baseline ──
-        energy_values = [f["energy_rms_db"] for f in cal_features if f.get("energy_rms_db", 0) != 0]
-        if energy_values:
-            baseline.energy_rms_db = float(np.mean(energy_values))
-        range_values = [
-            f["energy_dynamic_range_db"] for f in cal_features
-            if f.get("energy_dynamic_range_db", 0) > 0
-        ]
-        if range_values:
-            baseline.energy_dynamic_range_db = float(np.mean(range_values))
-        
+        baseline.energy_rms_db, baseline.energy_rms_std = _robust(
+            [f["energy_rms_db"] for f in cal_features if f.get("energy_rms_db", 0) != 0]
+        )
+        baseline.energy_dynamic_range_db, baseline.energy_range_std = _robust(
+            [f["energy_dynamic_range_db"] for f in cal_features if f.get("energy_dynamic_range_db", 0) > 0]
+        )
+
         # ── Voice quality baselines ──
-        jitter_values = [f["jitter_local_pct"] for f in cal_features if f.get("jitter_local_pct", 0) > 0]
-        if jitter_values:
-            baseline.jitter_pct = float(np.mean(jitter_values))
-        
-        shimmer_values = [f["shimmer_local_pct"] for f in cal_features if f.get("shimmer_local_pct", 0) > 0]
-        if shimmer_values:
-            baseline.shimmer_pct = float(np.mean(shimmer_values))
-        
-        hnr_values = [f["hnr_db"] for f in cal_features if f.get("hnr_db", 0) != 0]
-        if hnr_values:
-            baseline.hnr_db = float(np.mean(hnr_values))
-        
-        # ── Filler rate baseline ──
-        filler_values = [f["filler_rate_pct"] for f in cal_features if "filler_rate_pct" in f]
-        if filler_values:
-            baseline.filler_rate_pct = float(np.mean(filler_values))
-        
-        # ── Pause ratio baseline ──
-        pause_values = [f["pause_ratio"] for f in cal_features if "pause_ratio" in f]
-        if pause_values:
-            baseline.pause_ratio_pct = float(np.mean(pause_values))
-        
+        baseline.jitter_pct, baseline.jitter_std = _robust(
+            [f["jitter_local_pct"] for f in cal_features if f.get("jitter_local_pct", 0) > 0]
+        )
+        baseline.shimmer_pct, baseline.shimmer_std = _robust(
+            [f["shimmer_local_pct"] for f in cal_features if f.get("shimmer_local_pct", 0) > 0]
+        )
+        baseline.hnr_db, baseline.hnr_std = _robust(
+            [f["hnr_db"] for f in cal_features if f.get("hnr_db", 0) != 0]
+        )
+
+        # ── Filler rate + pause ratio (sparse: mean/σ, a median would be 0) ──
+        baseline.filler_rate_pct, baseline.filler_rate_std = _sparse(
+            [f["filler_rate_pct"] for f in cal_features if "filler_rate_pct" in f]
+        )
+        baseline.pause_ratio_pct, baseline.pause_ratio_std = _sparse(
+            [f["pause_ratio"] for f in cal_features if "pause_ratio" in f]
+        )
+
         # ── Compute speaking time and calibration confidence ──
         # Use transcript-derived speaking time as floor so that short windows
         # skipped by the feature extractor (<300ms) don't undercount speech.
@@ -134,7 +158,7 @@ class CalibrationModule:
         baseline.update_confidence()
         
         logger.info(
-            f"Baseline for {speaker_id}: "
+            f"Baseline ({mode}) for {speaker_id}: "
             f"F0={baseline.f0_mean:.1f}±{baseline.f0_std:.1f}Hz, "
             f"rate={baseline.speech_rate_wpm:.0f}wpm, "
             f"energy={baseline.energy_rms_db:.1f}dB, "
