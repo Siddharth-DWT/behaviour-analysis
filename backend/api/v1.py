@@ -31,7 +31,7 @@ from core.webhook_endpoints import (
     create_webhook_endpoint, list_webhook_endpoints, update_webhook_endpoint,
     delete_webhook_endpoint, rotate_secret,
 )
-from core.database import get_report, get_session_scope, get_signals
+from core.database import get_recovered_speech, get_report, get_session_scope, get_signals
 from api._session_launch import create_session_and_dispatch, create_session_from_url
 from api.sessions import _VIDEO_MIME_TYPES
 from services.webhook_service import callback_secret_for_user, validate_callback_url
@@ -221,6 +221,7 @@ async def v1_get_session(
     signals = await get_signals(session_id, limit=50000)
     report = await get_report(session_id)
     scope = await get_session_scope(session_id)
+    recovered = await get_recovered_speech(session_id)
 
     signals_by_agent: dict[str, int] = {}
     for s in signals:
@@ -238,6 +239,7 @@ async def v1_get_session(
         "signals_by_agent": signals_by_agent,
         "has_report": report is not None,
         "analysis": scope,   # which channels were analysed; null for older sessions
+        **({"recovered_speech": recovered} if recovered else {}),   # only on recordings that asked for the check
         "created_at": session.get("created_at"),
         "completed_at": session.get("completed_at"),
     }

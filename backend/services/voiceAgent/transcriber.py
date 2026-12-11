@@ -364,6 +364,7 @@ class Transcriber:
         run_behavioural: bool = True,
         translate_to: Optional[str] = None,
         entity_detection: bool = False,
+        recover_missing_speech: bool = False,
     ) -> dict:
         """
         Transcribe an audio file with word-level timestamps.
@@ -379,6 +380,7 @@ class Transcriber:
             key_terms:        Domain vocabulary list (word_boost / keywords per backend)
             multichannel:     Each audio channel is a separate speaker (not yet implemented)
             entity_detection: Request entity detection from AssemblyAI (entity-only mode)
+            recover_missing_speech: Where AssemblyAI returned no words but someone speaks, ask Deepgram
         """
         self._num_speakers = num_speakers
         self._audio_data = audio_data
@@ -482,6 +484,8 @@ class Transcriber:
             # timestamps along the way (all backends).
             if result:
                 result["segments"] = split_long_segments(result.get("segments", []))
+                if recover_missing_speech and result.get("backend") == "assemblyai" and not translate_to:
+                    self._recover_missing_speech(result, cloud_path)
 
             # ── Fallback: compute MFCC embeddings for non-pyannote backends ──
             # pyannote sets _last_speaker_embeddings as a side-effect of diarization.
@@ -526,6 +530,25 @@ class Transcriber:
             self._run_diarization = True
             self._run_behavioural = True
             self._translate_to = None
+
+    def _recover_missing_speech(self, result: dict, cloud_path: str) -> None:
+        """Fill in what AssemblyAI left out, in place. Keeps its transcript when that isn't possible."""
+        if not self._use_deepgram:
+            return
+        try:
+            from services.voiceAgent.missing_speech import fill_in
+
+            audio, rate = self._load_audio_cached(cloud_path)
+            segments, recovered = fill_in(
+                result["segments"], audio, rate,
+                lambda: (self._transcribe_deepgram(cloud_path) or {}).get("segments", []),
+            )
+            self._last_diarization_backend = "assemblyai"          # _transcribe_deepgram sets its own name
+            if recovered:
+                result["segments"] = segments
+                result["recovered_speech"] = {"service": "Deepgram", "stretches": recovered}
+        except Exception as exc:
+            logger.warning("Missing-speech check failed (non-fatal): %s", exc)
 
     def _load_audio_cached(self, path: str) -> tuple[np.ndarray, int]:
         """

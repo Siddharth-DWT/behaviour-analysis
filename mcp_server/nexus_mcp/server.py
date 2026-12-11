@@ -143,9 +143,11 @@ def _config(
     if num_speakers:
         config["num_speakers"] = num_speakers
     terms = [t.strip() for t in key_terms or [] if t.strip()]
-    transcription = {**({"language": language} if language else {}), **({"key_terms": terms} if terms else {})}
-    if transcription:
-        config["transcription"] = transcription
+    config["transcription"] = {
+        # Where AssemblyAI returns no words although someone speaks, NEXUS asks Deepgram. Only recordings from here.
+        "recover_missing_speech": True,
+        **({"language": language} if language else {}), **({"key_terms": terms} if terms else {}),
+    }
     return config
 
 
@@ -439,7 +441,13 @@ async def get_transcript(
     segments, names = await asyncio.gather(
         client().transcript(session_id), client().speaker_names(session_id),
     )
-    return _result(session, **summary.transcript_page(segments, names, start_segment))
+    recovered = session.get("recovered_speech") or {}
+    page = summary.transcript_page(segments, names, start_segment, recovered)
+    if not segments:
+        page["note"] = "No speech was found in this recording."
+    elif recovered:
+        page["tell_the_user"] = summary.recovered_note(recovered)
+    return _result(session, **page)
 
 
 AUDIO_AGENTS = ("voice", "language", "conversation")

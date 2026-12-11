@@ -154,6 +154,12 @@ After the first deploy with this, people reconnect the connector in Claude to se
   services, and that it may limit sites that don't. A few videos for your team is a small amount, but for regular use
   put them in storage meant for it, such as Cloudflare R2.
 
+## Missing speech
+
+AssemblyAI can leave out parts of fast speech, mostly Hindi. For recordings started from Claude, NEXUS looks for stretches
+where someone speaks but AssemblyAI returned nothing, and asks Deepgram for those. Claude then says so and marks the lines.
+This needs `DEEPGRAM_API_KEY` in `.env`; without it the transcript stays as AssemblyAI returned it.
+
 ## If something is wrong
 
 `docker logs behaviour-analysis-mcp` says which check failed.

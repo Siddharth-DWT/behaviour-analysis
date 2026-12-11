@@ -141,13 +141,27 @@ def moments(
     return result
 
 
-def transcript_page(segments: list[dict], names: dict[str, str], start_segment: int = 0) -> dict:
+def recovered_note(recovered: dict) -> str:
+    service = recovered["service"]
+    times = ", ".join(f"{clock(s['start_ms'])}-{clock(s['end_ms'])}" for s in recovered["stretches"])
+    return (
+        f"AssemblyAI returned no speech at {times}. NEXUS tried another model ({service}) there and found speech. "
+        f"Those lines are in the transcript, marked [{service}]."
+    )
+
+
+def transcript_page(
+    segments: list[dict], names: dict[str, str], start_segment: int = 0, recovered: Optional[dict] = None,
+) -> dict:
     """Readable transcript from `start_segment`, stopping at the size limit."""
+    stretches = (recovered or {}).get("stretches", [])
     lines: list[str] = []
     size, index = 0, start_segment
     while index < len(segments):
         seg = segments[index]
         line = f"[{clock(seg.get('start_ms'))}] {speaker_name(seg, names)}: {(seg.get('text') or '').strip()}"
+        if any(s["start_ms"] <= seg.get("start_ms", -1) < s["end_ms"] for s in stretches):
+            line += f" [{recovered['service']}]"
         if lines and size + len(line) > MAX_TRANSCRIPT_CHARS:
             break
         lines.append(line)

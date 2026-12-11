@@ -55,6 +55,7 @@ class Backend:
         ]
         self.signals = []
         self.report = None
+        self.recovered = None
         self.created = None
         self.job = None
         self.uploaded = None
@@ -145,6 +146,7 @@ def backend(monkeypatch, tmp_path):
     monkeypatch.setattr(v1_api, "get_signals", get_signals)
     monkeypatch.setattr(v1_api, "get_report", returning("report"))
     monkeypatch.setattr(v1_api, "get_session_scope", returning("scope"))
+    monkeypatch.setattr(v1_api, "get_recovered_speech", returning("recovered"))
     monkeypatch.setattr(sessions_api, "get_transcript", returning("segments"))
     monkeypatch.setattr(sessions_api, "list_sessions", list_sessions)
     monkeypatch.setattr(uploads_api, "create_session", create_session)
@@ -219,7 +221,7 @@ def test_upload_arrives_intact_with_its_switches(backend, audio_file, monkeypatc
     assert backend.uploaded == audio_file.read_bytes()
     assert result["session_id"] == SID and "notes" not in result
     assert backend.job["num_speakers"] == 3 and backend.job["meeting_type"] == "internal"
-    assert backend.job["transcription_config"] == {"language": "hi"}
+    assert backend.job["transcription_config"] == {"recover_missing_speech": True, "language": "hi"}
     assert backend.job["analysis_config"] == {"run_behavioural": True, "run_audio": True, "run_video": False}
     assert backend.job["retain_media"] is False
     assert backend.created["upload_config"]["analysis_scope"]["audio_analysis"] is True
@@ -227,7 +229,7 @@ def test_upload_arrives_intact_with_its_switches(backend, audio_file, monkeypatc
 
 def test_expected_names_reach_the_transcriber(backend, audio_file):
     start(audio_file, transcript=True, key_terms=["ArcOne", " Damac ", ""])
-    assert backend.job["transcription_config"] == {"key_terms": ["ArcOne", "Damac"]}
+    assert backend.job["transcription_config"] == {"recover_missing_speech": True, "key_terms": ["ArcOne", "Damac"]}
 
 
 def test_transcript_only(backend, audio_file):
@@ -321,7 +323,7 @@ def test_the_audio_is_fetched_and_sent(backend, ytdlp):
     assert backend.uploaded == b"sound only" and backend.job["video_path"] is None
     assert result["title"] == "My film ₹5" == backend.job["title"]
     assert backend.job["run_behavioural"] is False
-    assert backend.job["transcription_config"] == {"key_terms": ["ArcOne"]}
+    assert backend.job["transcription_config"] == {"recover_missing_speech": True, "key_terms": ["ArcOne"]}
     arguments = called()
     assert arguments[-2:] == ["--", "https://www.youtube.com/watch?v=abcdefghijk"]
     assert arguments[arguments.index("--use-extractors") + 1] == "youtube"     # never "any web page"
@@ -463,6 +465,21 @@ def test_transcript_uses_names_and_pages(backend, monkeypatch):
     monkeypatch.setattr(server.summary, "MAX_TRANSCRIPT_CHARS", 10)
     assert ok("get_transcript", session_id=SID)["next_start_segment"] == 1
     assert ok("get_transcript", session_id=SID, start_segment=1)["transcript"] == "[1:01] Speaker_1: Hi"
+
+
+def test_claude_says_when_another_model_found_the_speech(backend):
+    assert "tell_the_user" not in ok("get_transcript", session_id=SID)             # otherwise nothing
+    backend.recovered = {"service": "Deepgram", "stretches": [{"start_ms": 61_000, "end_ms": 70_000}]}
+    result = ok("get_transcript", session_id=SID)
+    assert result["transcript"] == "[0:00] Ana: Morning all\n[1:01] Speaker_1: Hi [Deepgram]"
+    assert "AssemblyAI returned no speech at 1:01-1:10" in result["tell_the_user"]
+    assert "tried another model (Deepgram)" in result["tell_the_user"]
+
+
+def test_no_speech_is_said_plainly(backend):
+    backend.segments = []
+    result = ok("get_transcript", session_id=SID)
+    assert result["note"] == "No speech was found in this recording." and "tell_the_user" not in result
 
 
 def test_audio_summary(backend):

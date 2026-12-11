@@ -26,6 +26,7 @@ class TranscriptionConfig(BaseModel):
     text_formatting: bool = False             # Smart formatting (dates, numbers, URLs)
     word_timestamps: bool = False             # Per-word timing
     temperature: Optional[float] = None       # 0.0–1.0 — AssemblyAI + Whisper randomness control
+    recover_missing_speech: bool = False      # Where AssemblyAI returns no words for speech, ask Deepgram (set by the MCP server)
 
 
 class AnalysisConfig(BaseModel):
@@ -60,6 +61,7 @@ class VoiceAnalysisResponse(BaseModel):
     summary: dict                               # Per-speaker stress / filler / tone stats
     transcript_segments: Optional[list[dict]] = None  # Diarised segments for Language Agent
     speaker_embeddings: Optional[dict] = None   # {speaker_label: [float, ...]} L2-normalised voice embeddings
+    recovered_speech: Optional[dict] = None     # {service, stretches: [{start_ms, end_ms}]} filled in by another service
 
 
 # ─────────────────────────────────────────────────────────

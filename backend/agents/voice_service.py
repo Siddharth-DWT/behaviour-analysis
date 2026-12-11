@@ -245,6 +245,7 @@ class VoiceAgentService(BaseAgentService):
             summary=summary,
             transcript_segments=transcript["segments"],
             speaker_embeddings=speaker_embeddings,
+            recovered_speech=transcript.get("recovered_speech"),
         )
 
     def _analyse_core(self, request: VoiceAnalysisRequest, session_id: str) -> dict:
@@ -318,6 +319,7 @@ class VoiceAgentService(BaseAgentService):
             entity_detection=(
                 not getattr(ac, "run_behavioural", True) and getattr(ac, "run_entity_extraction", True)
             ) if ac else False,
+            recover_missing_speech=getattr(tc, "recover_missing_speech", False) if tc else False,
         )
 
         duration_sec = transcript["duration_seconds"]

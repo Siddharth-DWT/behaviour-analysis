@@ -279,6 +279,12 @@ class AnalysisPipeline:
                 await insert_transcript_segments(session_id, transcript_segments, speaker_map)
             except Exception as exc:
                 logger.warning("[%s] Transcript persist failed: %s", session_id, exc)
+        if voice_result.get("recovered_speech"):
+            try:
+                from core.database import set_recovered_speech
+                await set_recovered_speech(session_id, voice_result["recovered_speech"])
+            except Exception as exc:
+                logger.warning("[%s] Recovered-speech note not saved (non-fatal): %s", session_id, exc)
 
         # ── Step 2: Language + Video in parallel ─────────────────────────────
         await self._set_step(session_id, "language")

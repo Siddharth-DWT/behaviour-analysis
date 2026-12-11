@@ -242,6 +242,25 @@ async def get_session_scope(session_id: str) -> Optional[dict]:
     return json.loads(raw) if isinstance(raw, str) else raw
 
 
+async def set_recovered_speech(session_id: str, recovered: dict) -> None:
+    """Remember which stretches of the transcript a second service filled in."""
+    pool = await get_pool()
+    await pool.execute(
+        "UPDATE sessions SET upload_config = COALESCE(upload_config, '{}'::jsonb) || "
+        "jsonb_build_object('recovered_speech', $2::jsonb) WHERE id = $1",
+        _uuid.UUID(session_id), json.dumps(recovered),
+    )
+
+
+async def get_recovered_speech(session_id: str) -> Optional[dict]:
+    """{service, stretches} when a second service filled in speech, otherwise None."""
+    pool = await get_pool()
+    raw = await pool.fetchval(
+        "SELECT upload_config->'recovered_speech' FROM sessions WHERE id = $1", _uuid.UUID(session_id),
+    )
+    return json.loads(raw) if isinstance(raw, str) else raw
+
+
 async def list_sessions(
     org_id: str = DEV_ORG_ID,
     limit: int = 25,
