@@ -40,9 +40,9 @@ All signals use a 0.0 to 1.0 confidence scale:
 | VOICE-CAL-01 | Speaker baseline calibration | First ~90s of speech, min 5 windows | Self-calibrating | ✅ Built |
 | VOICE-STRESS-01 | Composite vocal stress | 7-weighted components (see below) | score × cal_conf | ✅ Built |
 | VOICE-FILLER-01 | Filler word detection | Primary: um/uh/er; Secondary: like/you know | 0.90 × cal_conf | ✅ Built |
-| VOICE-FILLER-02 | Filler credibility threshold | >1.3% noticeable, >2.5% significant, >4.0% severe | 0.85 | ✅ Built |
-| VOICE-PITCH-01 | Pitch elevation flag | >+8% mild, >+15% significant, >+25% extreme | 0.50 × cal_conf | ✅ Built |
-| VOICE-RATE-01 | Speech rate anomaly | >±25% from baseline | 0.40 × cal_conf | ✅ Built |
+| VOICE-FILLER-02 | Filler credibility threshold | >2.5% noticeable (3.0% in internal meetings), >4.0% significant, >6.0% severe; normal speech is 1.3–4.4% (Bortfeld 2001) | 0.85 | ✅ Built |
+| VOICE-PITCH-01 | Pitch elevation flag | ≥+7% mild, ≥+12% significant, ≥+20% extreme, and unusual for that speaker (z ≥ 1.5) | 0.50 × cal_conf | ✅ Built |
+| VOICE-RATE-01 | Speech rate anomaly | >±20% from baseline, and unusual for that speaker (z ≥ 1.5) | 0.40 × cal_conf | ✅ Built |
 | VOICE-TONE-03 | Nervous/anxious tone | Multi-factor: F0↑ + variance↓ + rate↑ + jitter↑ | score × cal_conf | ✅ Built |
 | VOICE-TONE-04 | Confident/authoritative | Multi-factor: F0↓ + variance↑ + energy↑ + jitter↓ | score × cal_conf | ✅ Built |
 
@@ -261,7 +261,7 @@ Stivers et al. (2009) found 200ms is the universal preferred response time acros
 | Rule ID | Pair | Signal Name | Max Confidence |
 |---------|------|-------------|---------------|
 | FUSION-01 | Voice × Face | Emotional masking | 0.75 |
-| FUSION-02 | Content × Stress | Credibility assessment | 0.55 |
+| FUSION-02 | Content × Stress | Credibility assessment | 0.50 |
 | FUSION-03 | Body × Voice energy | Manufactured enthusiasm | 0.65 |
 | FUSION-04 | Gaze × Fillers | Uncertainty signal | 0.60 |
 | FUSION-05 | Buying × Body | Purchase intent validation | 0.70 |
@@ -272,7 +272,7 @@ Stivers et al. (2009) found 200ms is the universal preferred response time acros
 | FUSION-10 | Latency × Facial | Cognitive load | 0.65 |
 | FUSION-11 | Dominance × Gaze | Anxiety-driven dominance | 0.55 |
 | FUSION-12 | Interruption × Body | Interruption intent | 0.60 |
-| FUSION-13 | Persuasion × Pace | Urgency authenticity | 0.60 |
+| FUSION-13 | Persuasion (buying signal or propose/close/negotiate/commit) × Pace | Urgency authenticity | 0.60 |
 | FUSION-14 | Empathy × Nod | Rapport validation | 0.70 |
 | FUSION-15 | Filler × Gaze | Sustained uncertainty | 0.65 |
 

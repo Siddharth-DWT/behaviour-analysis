@@ -107,18 +107,19 @@ class TestFiller01:
         assert result["status"] == "filler_spike"
 
     def test_filler_credibility_severe(self):
-        """Filler rate > 4.0% → severe credibility impact."""
+        """Above 6 % → severe; 4–6 % → significant (normal speech is 1.3–4.4 %, Bortfeld 2001)."""
         b = self._baseline_with_fillers(rate=1.0)
-        f = {"filler_rate_pct": 4.5, "filler_count": 10, "um_count": 8, "uh_count": 2}
-        result = self.engine._rule_filler_01(f, b)
-        assert result["credibility_impact"] == "severe"
+        for rate, impact in ((6.5, "severe"), (6.0, "significant"), (4.5, "significant")):
+            f = {"filler_rate_pct": rate, "filler_count": 10, "um_count": 8, "uh_count": 2}
+            assert self.engine._rule_filler_01(f, b)["credibility_impact"] == impact, rate
 
     def test_filler_credibility_noticeable(self):
-        """Filler rate 1.3-2.5% → noticeable credibility impact."""
+        """2.5–4 % → noticeable. Below that only a rise over the person's own normal is reported."""
         b = self._baseline_with_fillers(rate=0.5)
-        f = {"filler_rate_pct": 1.5, "filler_count": 4, "um_count": 3, "uh_count": 1}
-        result = self.engine._rule_filler_01(f, b)
-        assert result["credibility_impact"] == "noticeable"
+        f = {"filler_rate_pct": 3.0, "filler_count": 4, "um_count": 3, "uh_count": 1}
+        assert self.engine._rule_filler_01(f, b)["credibility_impact"] == "noticeable"
+        result = self.engine._rule_filler_01({**f, "filler_rate_pct": 1.5}, b)
+        assert result["credibility_impact"] == "none" and result["status"] == "filler_spike"
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -133,8 +134,15 @@ class TestPitch01:
     def _baseline(self, f0=150.0):
         b = SpeakerBaseline(speaker_id="spk", session_id="sess")
         b.f0_mean = f0
+        b.f0_std = 8.0                     # how much this person's pitch usually varies (Hz)
         b.calibration_confidence = 0.9
         return b
+
+    def test_pitch_usual_for_a_lively_speaker(self):
+        """+10% isn't flagged for someone whose pitch varies that much anyway."""
+        b = self._baseline(150.0)
+        b.f0_std = 20.0
+        assert self.engine._rule_pitch_01({"f0_mean": 165.0}, b) is None
 
     def test_pitch_no_flag(self):
         """F0 only 5% above baseline → returns None (within normal range)."""

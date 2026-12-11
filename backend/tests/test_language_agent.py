@@ -66,11 +66,11 @@ class TestSentiment01:
         assert "negative" in result["label"]
 
     def test_sentiment_neutral(self):
-        f = make_features("Meeting on Tuesday", sentiment_value=0.50, sentiment_label="NEUTRAL")
-        result = self.engine._rule_sentiment_01(f)
-        assert result is not None
-        # abs(0.50) is not > 0.60, so it should be neutral
-        assert result["label"] == "neutral"
+        """Neutral up to ±0.35, the same neutral zone the LLM uses; mild just above it."""
+        for value, label in ((0.0, "neutral"), (0.35, "neutral"), (-0.35, "neutral"),
+                             (0.36, "mild_positive"), (-0.36, "mild_negative")):
+            f = make_features("Meeting on Tuesday", sentiment_value=value, sentiment_label="NEUTRAL")
+            assert self.engine._rule_sentiment_01(f)["label"] == label, value
 
     def test_sentiment_confidence_cap(self):
         """No signal confidence exceeds 0.85."""

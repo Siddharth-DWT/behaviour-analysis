@@ -98,7 +98,7 @@ class FusionRuleEngine:
         "FUSION-10": frozenset({"response_latency_pattern", "facial_stress"}),
         "FUSION-11": frozenset({"dominance_score", "gaze_direction_shift", "sustained_distraction"}),
         "FUSION-12": frozenset({"interruption_event", "body_lean"}),
-        "FUSION-13": frozenset({"speech_rate_anomaly", "tone_classification", "sentiment_score", "buying_signal",
+        "FUSION-13": frozenset({"speech_rate_anomaly", "tone_classification", "buying_signal",
                                 "intent_classification", "filler_detection", "vocal_stress_score"}),
         "FUSION-14": frozenset({"empathy_language", "head_nod", "rapport_signal", "sentiment_score"}),
         "FUSION-15": frozenset({"tone_classification", "vocal_stress_score", "pitch_elevation_flag", "speech_rate_anomaly",
@@ -524,12 +524,12 @@ class FusionRuleEngine:
         creating urgency?
 
         Logic:
-          IF buying_signal or positive_intent detected
+          IF buying_signal or a persuading intent (propose, close, negotiate, commit) detected
              AND speech_rate_anomaly = rate_elevated
           THEN assess urgency authenticity
 
         Authentic urgency:
-          - Rate elevated + tone confident + sentiment positive
+          - Rate elevated + tone confident + low stress
           → genuine excitement about the topic
 
         Manufactured urgency:
@@ -549,8 +549,8 @@ class FusionRuleEngine:
         if not rate_signals:
             return None
 
-        # Need persuasion/engagement language:
-        # buying signals, specific intents, OR strong positive sentiment
+        # Need persuasion language: buying signals or specific intents. Positive
+        # sentiment isn't enough: someone cheerful who speaks fast isn't urging.
         buying_signals = [
             s for s in language_signals
             if s.get("signal_type") == "buying_signal"
@@ -560,24 +560,12 @@ class FusionRuleEngine:
             if s.get("signal_type") == "intent_classification"
             and s.get("value_text") in ("PROPOSE", "CLOSE", "NEGOTIATE", "COMMIT")
         ]
-        positive_sentiment = [
-            s for s in language_signals
-            if s.get("signal_type") == "sentiment_score"
-            and _to_float(s.get("value", 0)) > 0.40
-        ]
-
-        persuasion_present = (
-            len(buying_signals) > 0
-            or len(intent_signals) > 0
-            or len(positive_sentiment) > 0
-        )
-
-        if not persuasion_present:
+        all_persuasion = buying_signals + intent_signals
+        if not all_persuasion:
             return None
 
         # Find time-aligned rate + persuasion pair (within 10s)
         ALIGN_MS = 10_000
-        all_persuasion = buying_signals + intent_signals + positive_sentiment
         latest_rate = None
         for rs in sorted(rate_signals, key=lambda s: _to_int(s.get("window_start_ms", 0)), reverse=True):
             rs_time = _to_int(rs.get("window_start_ms", 0))

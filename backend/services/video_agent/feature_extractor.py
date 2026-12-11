@@ -6589,8 +6589,8 @@ class SpeakerFaceMapper:
             - windows_by_face:  {Face_N: [WindowFeatures, ...]} — ownership by face track
             - lip_sync_scores:  {Speaker_N: correlation_score} — accepted linkage scores
             - face_to_speaker:  {face_index_int: "Speaker_N"} — conservative linkage map
-              Exported only for sufficiently positive scores; time-overlap fallback is
-              used for is_speaking state only, not identity linking.
+              Exported only for sufficiently positive scores; the time-overlap fallback
+              links a face only when it is the one shown while that voice speaks.
 
         Assignment priority: asd > lip_sync > time_overlap
         """
@@ -6688,11 +6688,12 @@ class SpeakerFaceMapper:
                 face_indices, speakers, windows, diar_segments
             )
             method = "time_overlap"
-            # time_overlap is reliable (single-speaker or no-data sessions) —
-            # use its mapping directly for is_speaking.
+            # Being on screen while a voice speaks says nothing when the others are on
+            # screen too, so such guesses are neither exported nor used for is_speaking.
             confident_face_to_speaker = {
                 fi: spk for fi, spk in face_to_speaker.items()
                 if spk.startswith("Speaker_")
+                and self._stands_out_while_speaking(fi, spk, windows, diar_segments)
             }
 
         # Merge active-tile pre-assignments for any face not already in
@@ -6740,9 +6741,9 @@ class SpeakerFaceMapper:
                 lip_sync_scores[spk] = round(score, 4)
                 confident_mapping[fi] = spk
         elif method == "time_overlap":
-            # Export any face with positive speaking-time overlap. Sentinel score 1.0
-            # is above SESSION_FACE_LOCK_MIN_SCORE so the gateway treats it as a
-            # confirmed face→speaker link for registry matching.
+            # Only faces that stand out while the voice speaks are left here. Sentinel
+            # score 1.0 is above SESSION_FACE_LOCK_MIN_SCORE so the gateway treats it
+            # as a confirmed face→speaker link for registry matching.
             for fi, spk in confident_face_to_speaker.items():
                 score = assignment_scores.get(fi, 0.0)
                 if score > 0.0:
@@ -6910,6 +6911,31 @@ class SpeakerFaceMapper:
 
         return self._hungarian_assign(face_indices, speakers, scores)
 
+    @staticmethod
+    def _shown_while_speaking(
+        face_index: int, speaker: str, windows: list[WindowFeatures], diar_segments: list[dict],
+    ) -> float:
+        """How long (ms) a face is on screen while a voice speaks."""
+        spoken = [(s.get("start_ms", 0), s.get("end_ms", 0)) for s in diar_segments if s.get("speaker") == speaker]
+        return float(sum(
+            max(0, min(wf.window_end_ms, end) - max(wf.window_start_ms, start))
+            for wf in windows if getattr(wf, "face_index", 0) == face_index
+            for start, end in spoken
+        ))
+
+    def _stands_out_while_speaking(
+        self, face_index: int, speaker: str, windows: list[WindowFeatures], diar_segments: list[dict],
+    ) -> bool:
+        """
+        True when this face is on screen at least twice as long as any other while
+        the voice speaks, as in a view that switches to whoever is talking. In a
+        view showing everyone all the time no face does.
+        """
+        others = {getattr(wf, "face_index", 0) for wf in windows} - {face_index}
+        own = self._shown_while_speaking(face_index, speaker, windows, diar_segments)
+        return own > 0 and all(
+            own >= 2 * self._shown_while_speaking(other, speaker, windows, diar_segments) for other in others)
+
     def _time_overlap_assignment(
         self,
         face_indices: list[int],
@@ -6918,25 +6944,10 @@ class SpeakerFaceMapper:
         diar_segments: list[dict],
     ) -> tuple[dict[int, str], dict[int, float]]:
         """Fallback: original time-overlap approach used when lip data is unavailable."""
-        by_face: dict[int, list[WindowFeatures]] = defaultdict(list)
-        for wf in windows:
-            by_face[getattr(wf, "face_index", 0)].append(wf)
-
-        scores: dict[tuple[int, str], float] = {}
-        for face_idx in face_indices:
-            for speaker in speakers:
-                total_ov = 0.0
-                for wf in by_face.get(face_idx, []):
-                    for seg in diar_segments:
-                        if seg.get("speaker") != speaker:
-                            continue
-                        total_ov += max(
-                            0.0,
-                            min(wf.window_end_ms, seg.get("end_ms", 0))
-                            - max(wf.window_start_ms, seg.get("start_ms", 0)),
-                        )
-                scores[(face_idx, speaker)] = total_ov
-
+        scores = {
+            (face_idx, speaker): self._shown_while_speaking(face_idx, speaker, windows, diar_segments)
+            for face_idx in face_indices for speaker in speakers
+        }
         return self._hungarian_assign(face_indices, speakers, scores)
 
     @staticmethod

@@ -10,6 +10,7 @@ import pytest
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
+from services.fusion_agent.confidence import DECEPTION_CAP
 from services.fusion_agent.rules import FusionRuleEngine
 
 
@@ -67,7 +68,6 @@ class TestFusion02:
         result = engine._rule_fusion_02(voice, lang)
         assert result is not None
         assert result["level"] in ("credibility_concern", "mild_incongruence")
-        assert result["confidence"] <= 0.55  # Hard cap
 
     def test_credibility_insufficient_voice(self, engine):
         """No voice signals → rule returns None gracefully."""
@@ -82,12 +82,15 @@ class TestFusion02:
         assert result is None
 
     def test_credibility_confidence_hard_cap(self, engine):
-        """Confidence must never exceed 0.55 for this deception-adjacent rule."""
-        voice = [voice_signal("vocal_stress_score", 1.0, "high_stress")]
+        """What users see never exceeds the cap for rules that imply (in)credibility, in any meeting type."""
+        voice = [voice_signal("vocal_stress_score", 1.0, "high_stress"),
+                 voice_signal("filler_detection", 2.0, "filler_spike"),
+                 voice_signal("pitch_elevation_flag", 0.5, "pitch_elevated_extreme")]
         lang = [lang_signal("sentiment_score", 1.0, "strong_positive")]
-        result = engine._rule_fusion_02(voice, lang)
-        if result is not None:
-            assert result["confidence"] <= 0.55
+        for content_type in ("sales_call", "internal", "interview", "interrogation_video"):
+            shown = [s for s in engine.evaluate("Speaker_0", voice, lang, content_type=content_type)
+                     if s["signal_type"] == "stress_sentiment_incongruence"]
+            assert shown and all(s["confidence"] <= DECEPTION_CAP for s in shown), content_type
 
     def test_credibility_negative_sentiment_no_fire(self, engine):
         """Negative sentiment + high stress → rule doesn't fire (logic requires positive)."""
@@ -104,16 +107,26 @@ class TestFusion02:
 class TestFusion07:
 
     def test_incongruence_detected(self, engine):
-        """Positive sentiment + weak power → verbal incongruence."""
+        """Positive sentiment + weak power + a stressed voice → verbal incongruence."""
         lang = [
             lang_signal("sentiment_score", 0.80, "strong_positive"),
-            lang_signal("power_language_score", 0.25, "weak_power",
+            lang_signal("power_language_score", 0.20, "weak_power",
                         metadata={"powerless_feature_count": 5}),
         ]
-        result = engine._rule_fusion_07(lang)
+        result = engine._rule_fusion_07(lang, [voice_signal("vocal_stress_score", 0.50, "elevated")])
         assert result is not None
         assert "incongruence" in result["level"]
         assert result["confidence"] <= 0.70
+
+    def test_hedging_without_voice_stress_is_only_hedging(self, engine):
+        """The same words in a calm voice are polite hedging, at low confidence."""
+        lang = [
+            lang_signal("sentiment_score", 0.80, "strong_positive"),
+            lang_signal("power_language_score", 0.20, "weak_power"),
+        ]
+        for voice in ([], [voice_signal("vocal_stress_score", 0.20, "low_stress")]):
+            result = engine._rule_fusion_07(lang, voice)
+            assert result["level"] == "hedged_agreement" and result["confidence"] <= 0.35
 
     def test_no_incongruence_high_power(self, engine):
         """Positive sentiment + HIGH power → no incongruence signal."""
@@ -152,15 +165,16 @@ class TestFusion07:
         assert engine._rule_fusion_07(lang_no_sent) is None
 
     def test_incongruence_boosted_by_objection(self, engine):
-        """Objection present alongside incongruence → boosted confidence and renamed level."""
+        """An objection alongside incongruence makes it stronger and is named in the evidence."""
+        voice = [voice_signal("vocal_stress_score", 0.50, "elevated")]
         lang = [
             lang_signal("sentiment_score", 0.80, "strong_positive"),
             lang_signal("power_language_score", 0.20, "powerless"),
-            lang_signal("objection_signal", 0.70, "direct_objection"),
         ]
-        result = engine._rule_fusion_07(lang)
-        assert result is not None
-        assert result["level"] == "incongruence_with_objection"
+        without = engine._rule_fusion_07(lang, voice)
+        result = engine._rule_fusion_07(lang + [lang_signal("objection_signal", 0.70, "direct_objection")], voice)
+        assert result["confidence"] > without["confidence"] and result["score"] > without["score"]
+        assert result["evidence"]["objection_present"] and not without["evidence"]["objection_present"]
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -172,7 +186,7 @@ class TestFusion13:
     def test_authentic_urgency(self, engine):
         """Rate elevated + confident tone + enthusiasm sub-class → authentic_urgency."""
         voice = [
-            voice_signal("speech_rate_anomaly", 45.0, "rate_elevated",
+            voice_signal("speech_rate_anomaly", 0.45, "rate_elevated",
                          metadata={"sub_classification": "enthusiasm_driven_acceleration"}),
             voice_signal("tone_classification", 0.65, "confident"),
             voice_signal("vocal_stress_score", 0.20, "low_stress"),
@@ -186,7 +200,7 @@ class TestFusion13:
     def test_manufactured_urgency(self, engine):
         """Rate elevated + nervous tone + anxiety sub-class + high stress → manufactured."""
         voice = [
-            voice_signal("speech_rate_anomaly", 50.0, "rate_elevated",
+            voice_signal("speech_rate_anomaly", 0.50, "rate_elevated",
                          metadata={"sub_classification": "anxiety_driven_acceleration"}),
             voice_signal("tone_classification", 0.65, "nervous"),
             voice_signal("vocal_stress_score", 0.70, "high_stress"),
@@ -206,15 +220,19 @@ class TestFusion13:
 
     def test_no_persuasion_no_fire(self, engine):
         """Rate elevated but no buying/persuasion signal → rule does not fire."""
-        voice = [voice_signal("speech_rate_anomaly", 40.0, "rate_elevated")]
-        lang = [lang_signal("sentiment_score", 0.50, "positive")]
-        result = engine._rule_fusion_13(voice, lang)
-        assert result is None
+        voice = [voice_signal("speech_rate_anomaly", 0.40, "rate_elevated")]
+        for sentiment in (0.50, 0.95):                     # being positive isn't persuading
+            assert engine._rule_fusion_13(voice, [lang_signal("sentiment_score", sentiment, "positive")]) is None
+
+    def test_persuading_intents_count(self, engine):
+        """Closing or negotiating while speaking fast → the rule fires without a buying signal."""
+        voice = [voice_signal("speech_rate_anomaly", 0.45, "rate_elevated")]
+        assert engine._rule_fusion_13(voice, [lang_signal("intent_classification", 0.8, "CLOSE")]) is not None
 
     def test_urgency_confidence_cap(self, engine):
         """Confidence must never exceed 0.60."""
         voice = [
-            voice_signal("speech_rate_anomaly", 100.0, "rate_elevated",
+            voice_signal("speech_rate_anomaly", 1.0, "rate_elevated",
                          metadata={"sub_classification": "enthusiasm_driven_acceleration"}),
             voice_signal("tone_classification", 1.0, "confident"),
             voice_signal("vocal_stress_score", 0.05, "low_stress"),

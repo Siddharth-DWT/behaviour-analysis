@@ -141,6 +141,7 @@ def mock_llm_client(monkeypatch):
         import services.language_agent.rules as rules_mod
         monkeypatch.setattr(rules_mod, "llm_complete", mock.complete)
         monkeypatch.setattr(rules_mod, "llm_acomplete", mock.acomplete)
+        monkeypatch.setattr(rules_mod, "_llm_ready", True)      # it remembers the first check, made without a key
     except (ImportError, AttributeError):
         pass
 
