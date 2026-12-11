@@ -42,9 +42,13 @@ Confidence caps:
   FUSION-07: 0.70   FUSION-08: 0.55   FUSION-09: 0.60
   FUSION-10: 0.60   FUSION-11: 0.65   FUSION-12: 0.55
   FUSION-13: 0.60   FUSION-14: 0.70   FUSION-15: 0.60
+  Every output is also held to its strongest input + FUSION_GAIN, and the
+  concealment/credibility rules to DECEPTION_CAP (see confidence.py).
 """
 import logging
 from typing import Optional
+
+from .confidence import DECEPTION_CAP, bounded, usable_emotion
 
 try:
     from shared.config.content_type_profile import ContentTypeProfile
@@ -78,6 +82,34 @@ class FusionRuleEngine:
     Evaluates cross-modal pairwise rules by correlating signals
     from different agents within temporal windows.
     """
+
+    # Signal types each rule reads — its output may not be more confident than
+    # the strongest of these (plus FUSION_GAIN).
+    RULE_INPUTS: dict[str, frozenset[str]] = {
+        "FUSION-01": frozenset({"tone_classification", "facial_emotion"}),
+        "FUSION-02": frozenset({"vocal_stress_score", "sentiment_score", "filler_detection", "pitch_elevation_flag"}),
+        "FUSION-03": frozenset({"vocal_stress_score", "facial_stress"}),
+        "FUSION-04": frozenset({"filler_detection", "gaze_direction_shift", "sustained_distraction"}),
+        "FUSION-05": frozenset({"head_nod", "head_shake", "objection_signal"}),
+        "FUSION-06": frozenset({"body_lean", "attention_level"}),
+        "FUSION-07": frozenset({"power_language_score", "sentiment_score", "objection_signal", "vocal_stress_score", "filler_detection"}),
+        "FUSION-08": frozenset({"gaze_direction_shift", "sustained_distraction", "power_language_score"}),
+        "FUSION-09": frozenset({"smile_type", "sentiment_score", "objection_signal"}),
+        "FUSION-10": frozenset({"response_latency_pattern", "facial_stress"}),
+        "FUSION-11": frozenset({"dominance_score", "gaze_direction_shift", "sustained_distraction"}),
+        "FUSION-12": frozenset({"interruption_event", "body_lean"}),
+        "FUSION-13": frozenset({"speech_rate_anomaly", "tone_classification", "sentiment_score", "buying_signal",
+                                "intent_classification", "filler_detection", "vocal_stress_score"}),
+        "FUSION-14": frozenset({"empathy_language", "head_nod", "rapport_signal", "sentiment_score"}),
+        "FUSION-15": frozenset({"tone_classification", "vocal_stress_score", "pitch_elevation_flag", "speech_rate_anomaly",
+                                "facial_emotion", "facial_stress", "facial_engagement", "smile_type", "laughter"}),
+    }
+    # Rules whose output implies concealment, masking or (in)credibility.
+    # Behavioural cues to deception are near chance (Bond & DePaulo 2006;
+    # Hartwig & Bond 2014), so these never exceed DECEPTION_CAP.
+    DECEPTION_ADJACENT: frozenset[str] = frozenset({
+        "FUSION-01", "FUSION-02", "FUSION-03", "FUSION-08", "FUSION-09",
+    })
 
     def evaluate(
         self,
@@ -114,6 +146,7 @@ class FusionRuleEngine:
 
         video_signals = video_signals or []
         conversation_signals = conversation_signals or []
+        window_inputs = voice_signals + language_signals + video_signals + conversation_signals
         signals = []
 
         def _maybe_append(rule_id: str, result: dict | None, signal_type: str):
@@ -121,9 +154,13 @@ class FusionRuleEngine:
                 return
             if profile and profile.is_gated(rule_id):
                 return
-            conf = round(result["confidence"], 4)
+            conf = result["confidence"]
             if profile:
-                conf = round(profile.apply_confidence(rule_id, conf), 4)
+                conf = profile.apply_confidence(rule_id, conf)
+            wanted = self.RULE_INPUTS.get(rule_id, frozenset())
+            inputs = [s for s in window_inputs if s.get("signal_type") in wanted]
+            cap = DECEPTION_CAP if rule_id in self.DECEPTION_ADJACENT else 1.0
+            conf = round(bounded(conf, inputs, cap), 4)
             # Canonical type; display renames happen at the output boundary.
             signals.append({
                 "agent": "fusion",
@@ -681,7 +718,11 @@ class FusionRuleEngine:
         """
         ALIGN_MS = 8_000
         tone_sigs = [s for s in voice_signals if s.get("signal_type") == "tone_classification"]
-        face_sigs = [s for s in video_signals if s.get("signal_type") == "facial_emotion"]
+        # Weak readings are mostly brow/mouth movement of concentration or speech.
+        face_sigs = [
+            s for s in video_signals
+            if s.get("signal_type") == "facial_emotion" and usable_emotion(s)
+        ]
 
         if not tone_sigs or not face_sigs:
             return None
@@ -726,7 +767,8 @@ class FusionRuleEngine:
                 else:
                     level = "mild_masking"
 
-                raw_conf = min(0.40 + score * 0.25, max_confidence)
+                # Both readings must hold, so the pair is no surer than the weaker one.
+                raw_conf = min(tone_conf, f_conf, max_confidence)
                 best = {
                     "score": score,
                     "level": level,
@@ -1495,7 +1537,10 @@ class FusionRuleEngine:
         v_rate_sigs   = [s for s in voice_signals if s.get("signal_type") == "speech_rate_anomaly"]
 
         # ── Face features ─────────────────────────────────────────────────────
-        f_emotion_sigs = [s for s in video_signals if s.get("signal_type") == "facial_emotion"]
+        f_emotion_sigs = [
+            s for s in video_signals
+            if s.get("signal_type") == "facial_emotion" and usable_emotion(s)
+        ]
         f_smile_sigs   = [s for s in video_signals if s.get("signal_type") == "smile_type"]
         f_stress_sigs  = [s for s in video_signals if s.get("signal_type") == "facial_stress"]
         f_engage_sigs  = [s for s in video_signals if s.get("signal_type") == "facial_engagement"]
@@ -1527,9 +1572,11 @@ class FusionRuleEngine:
             best_emo = max(f_emotion_sigs, key=lambda s: _to_float(s.get("confidence", 0)))
             face_val = FACE_VALENCE.get(best_emo.get("value_text", ""), 0.0)
         if f_smile_sigs:
+            # Eye constriction marks a stronger smile, not a more genuine one
+            # (Krumhuber & Manstead 2009; Girard et al. 2021).
             best_smile = max(f_smile_sigs, key=lambda s: _to_float(s.get("confidence", 0)))
             vt = best_smile.get("value_text", "")
-            face_val = max(face_val, 0.8 if "duchenne" in vt else 0.3 if "social" in vt else 0.0)
+            face_val = max(face_val, 0.6 if vt in ("duchenne", "social", "smile") else 0.0)
         if f_laugh_sigs:
             face_val = max(face_val, 0.9)
 

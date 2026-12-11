@@ -34,6 +34,7 @@ from core.database import (
     list_expired_media_buffers,
     set_session_media_buffer,
 )
+from services.fusion_agent.confidence import EMOTION_MIN_CONFIDENCE
 from shared.models.requests import (
     ConversationAnalysisRequest,
     FusionAnalyseRequest,
@@ -1343,8 +1344,8 @@ def _rekey_video_for_fusion(
 
 # A "dominant facial emotion" for the report needs confident readings: 18
 # windows of "angry" at 0.20 confidence (below what the dashboard shows) made the
-# report call a neutral, thinking face "angry".
-EMOTION_MIN_CONFIDENCE = 0.35
+# report call a neutral, thinking face "angry". The confidence bar
+# (EMOTION_MIN_CONFIDENCE) is shared with fusion evidence.
 EMOTION_MIN_WINDOWS = 3
 EMOTION_MIN_SHARE = 0.30          # of the person's confident emotion readings
 # Presence windows closer than this are one on-camera stretch in the report.

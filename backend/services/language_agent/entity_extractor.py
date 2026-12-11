@@ -14,7 +14,19 @@ import json
 import logging
 from typing import Optional
 
+from shared.config.content_types import get_config
+
 logger = logging.getLogger("nexus.language.entities")
+
+
+# For someone whose role can't be told, or who is only mentioned.
+DEFAULT_ROLE = "participant"
+
+
+def _roles_for(content_type: str) -> list[str]:
+    """The roles people can have in this meeting type, lower case."""
+    roles = [role.lower() for role in get_config(content_type)["roles"]]
+    return roles if DEFAULT_ROLE in roles else roles + [DEFAULT_ROLE]
 
 
 def _match_timestamp(text: str, seg_texts: list[tuple[str, int]]) -> int:
@@ -88,7 +100,8 @@ class EntityExtractor:
             "from the following transcript. Return ONLY valid JSON, no commentary."
         )
 
-        user_prompt = f"""Analyse this {content_type} transcript ({duration_sec} seconds long) and extract entities.
+        roles = _roles_for(content_type)
+        user_prompt = f"""Analyse this {get_config(content_type)["label"].lower()} transcript ({duration_sec} seconds long) and extract entities.
 
 TRANSCRIPT (timestamps in [M:SS] format, in milliseconds):
 {transcript_text}
@@ -96,7 +109,7 @@ TRANSCRIPT (timestamps in [M:SS] format, in milliseconds):
 Return a JSON object with these keys:
 {{
   "people": [
-    {{"name": "string", "role": "seller|prospect|interviewer|candidate|participant", "speaker_label": "Speaker_0", "first_mention_ms": number}}
+    {{"name": "string", "role": "{"|".join(roles)}", "speaker_label": "Speaker_0", "first_mention_ms": number}}
   ],
   "companies": [
     {{"name": "string", "context": "short description", "first_mention_ms": number}}
@@ -118,17 +131,11 @@ Return a JSON object with these keys:
 
 CRITICAL RULES:
 1. TOPICS: You MUST return 3-7 distinct conversation phases. Each phase covers a DIFFERENT time range. They must cover the full duration (0 to {duration_ms}ms) with no gaps.
-   Example for a {duration_sec}-second sales call:
-   [
-     {{"name": "Introduction", "start_ms": 0, "end_ms": 5000}},
-     {{"name": "Initial objection", "start_ms": 5000, "end_ms": 13000}},
-     {{"name": "Pitch & discussion", "start_ms": 13000, "end_ms": 35000}},
-     {{"name": "Value proposition", "start_ms": 35000, "end_ms": 44000}},
-     {{"name": "Closing & next steps", "start_ms": 44000, "end_ms": {duration_ms}}}
-   ]
+   Name each phase after what was actually discussed. Example of the format only:
+   {self._example_topics(segments, content_type, duration_ms)}
 2. TIMESTAMPS: All timestamp_ms values MUST be actual millisecond values from the transcript (NOT zero). Use the [M:SS] timestamps shown in the transcript and convert to milliseconds.
 3. EXACT QUOTES: For objections, commitments, and buying signals, use the EXACT words from the transcript — do NOT paraphrase or summarize.
-4. PEOPLE: Extract ALL person names mentioned anywhere in the conversation — including names in greetings, sign-offs, or mid-conversation references like "thank you Holly" or "hi John". For EACH person found, identify which Speaker_X label they correspond to. In a sales call, the person who introduces themselves and their company is the Seller; the person who answers is the Prospect.
+4. PEOPLE: Extract ALL person names mentioned anywhere in the conversation — including names in greetings, sign-offs, or mid-conversation references like "thank you Holly" or "hi John". For EACH person found, identify which Speaker_X label they correspond to. ROLE must be one of: {", ".join(roles)}. {get_config(content_type)["role_guide"]} Use "{DEFAULT_ROLE}" when the transcript doesn't make it clear, and for people who are only mentioned.
 5. OBJECTION RESOLUTION: For each objection, check whether the SAME SPEAKER who raised it later did ANY of these:
    - Agreed to next steps (shared email, scheduled a call, said "sounds good", "yes", "sure")
    - Asked specification questions showing interest (e.g., "have you worked in education?")
@@ -152,7 +159,7 @@ Return ONLY the JSON object."""
             return self._extract_lightweight(segments, content_type)
 
         # Validate and clean
-        return self._validate(result, segments)
+        return self._validate(result, segments, roles)
 
     # ──────────────────────────────────────────
     # Lightweight fallback (no LLM)
@@ -198,7 +205,7 @@ Return ONLY the JSON object."""
             if m:
                 people.append({
                     "name": m.group(1).strip(),
-                    "role": "seller" if content_type == "sales_call" else "participant",
+                    "role": "seller" if content_type == "sales_call" else DEFAULT_ROLE,
                     "speaker_label": speaker,
                     "first_mention_ms": seg.get("start_ms", 0),
                 })
@@ -217,6 +224,15 @@ Return ONLY the JSON object."""
             "commitments": [],
             "key_terms": key_terms,
         }
+
+    def _example_topics(self, segments: list[dict], content_type: str, duration_ms: int) -> str:
+        """A topics array in the right shape, with phase names that suit the meeting type."""
+        names = self._guess_phase_names(segments, content_type)
+        edges = [duration_ms * i // len(names) for i in range(len(names) + 1)]
+        return json.dumps([
+            {"name": name, "start_ms": start, "end_ms": end}
+            for name, start, end in zip(names, edges, edges[1:])
+        ])
 
     def _guess_phase_names(self, segments: list[dict], content_type: str) -> list[str]:
         """Guess conversation phase names from content."""
@@ -267,8 +283,12 @@ Return ONLY the JSON object."""
         return None
 
     @staticmethod
-    def _validate(result: dict, segments: list[dict]) -> dict:
-        """Validate and clean LLM output."""
+    def _validate(result: dict, segments: list[dict], roles: list[str]) -> dict:
+        """Validate and clean LLM output. `roles` are the only ones this meeting type has."""
+        for person in result.get("people") or []:
+            role = str(person.get("role") or "").strip().lower()
+            person["role"] = role if role in roles else DEFAULT_ROLE
+
         duration_ms = max((s.get("end_ms", 0) for s in segments), default=0)
 
         # Ensure all expected keys exist

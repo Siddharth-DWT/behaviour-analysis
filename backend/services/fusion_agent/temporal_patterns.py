@@ -37,6 +37,24 @@ def _linear_slope(values: list[float]) -> float:
     return 0.0 if denom == 0 else (n * sum_xy - sum_x * sum_y) / denom
 
 
+_ENGAGEMENT_TYPES = frozenset({"attention_level", "facial_engagement", "conversation_engagement"})
+_HIGH_ENGAGEMENT = frozenset({"high_attention", "high_engagement", "highly_engaged", "engaged"})
+_LOW_ENGAGEMENT = frozenset({"reduced_attention", "low_engagement", "passive", "disengaged"})
+
+
+def _signed_engagement(s: dict) -> float:
+    """+confidence for a high-engagement label, -confidence for a low one, else 0."""
+    if s.get("signal_type") not in _ENGAGEMENT_TYPES:
+        return 0.0
+    label = s.get("value_text") or ""
+    conf = float(s.get("confidence") or 0.5)
+    if label in _HIGH_ENGAGEMENT:
+        return conf
+    if label in _LOW_ENGAGEMENT:
+        return -conf
+    return 0.0
+
+
 def _bucket_signals(
     signals: list[dict],
     signal_type: str,
@@ -244,34 +262,42 @@ class TemporalPatternEngine:
         self, speaker_id: str, signals: list[dict], ss: int, se: int
     ) -> Optional[dict]:
         """
-        Progressive disengagement over the session.
-        Counts engagement-related signals per time bucket; declining count = decay.
+        Progressive disengagement over the session: the engagement LEVEL per
+        time bucket — the mean of signed engagement readings (high labels +,
+        low labels −) — early vs late. Summing per bucket measured how many
+        signals there were (on camera early, screenshare thumbnails later), and
+        summing unsigned confidence counted "low engagement" as engagement.
+        Buckets without readings are skipped.
         """
         bucket_ms = (se - ss) / self.N_BUCKETS
-        eng_counts = [0.0] * self.N_BUCKETS
-        ENGAGEMENT_TYPES = frozenset({
-            "attention_level", "facial_engagement", "conversation_engagement",
-        })
+        sums = [0.0] * self.N_BUCKETS
+        counts = [0] * self.N_BUCKETS
 
         for s in signals:
-            if s.get("signal_type") not in ENGAGEMENT_TYPES:
+            signed = _signed_engagement(s)
+            if not signed:
                 continue
             t   = (s.get("window_start_ms", 0) + s.get("window_end_ms", 0)) / 2.0
             idx = min(max(int((t - ss) / bucket_ms), 0), self.N_BUCKETS - 1)
-            eng_counts[idx] += s.get("confidence", 0.5)
+            sums[idx] += signed
+            counts[idx] += 1
 
-        if max(eng_counts) < 0.1:
+        levels = [sums[i] / counts[i] if counts[i] else None for i in range(self.N_BUCKETS)]
+        early = [v for v in levels[:3] if v is not None]
+        late = [v for v in levels[-3:] if v is not None]
+        if not early or not late:
             return None
 
-        early_avg = sum(eng_counts[:3]) / 3
-        late_avg  = sum(eng_counts[-3:]) / 3
+        early_avg = sum(early) / len(early)
+        late_avg  = sum(late) / len(late)
         delta     = late_avg - early_avg
 
         if delta > -0.20:
             return None  # not enough decay
 
-        slope      = _linear_slope(eng_counts)
-        confidence = min(abs(slope) * 2.0, 0.65)
+        observed = [v for v in levels if v is not None]
+        slope      = _linear_slope(observed)
+        confidence = min(abs(delta), 0.65)
 
         return self._make_signal(
             "T-02", "engagement_decay", speaker_id, round(delta, 4),
@@ -280,7 +306,8 @@ class TemporalPatternEngine:
                 "early_avg":     round(early_avg, 4),
                 "late_avg":      round(late_avg, 4),
                 "slope":         round(slope, 6),
-                "bucket_counts": [round(v, 3) for v in eng_counts],
+                "bucket_levels": [None if v is None else round(v, 3) for v in levels],
+                "bucket_counts": counts,
             },
         )
 
@@ -359,7 +386,8 @@ class TemporalPatternEngine:
 
         n_mini = max(1, int((se - ss) / MINI_BUCKET_MS))
         stress_trace = [0.0] * n_mini
-        engage_trace = [0.0] * n_mini
+        engage_sum = [0.0] * n_mini
+        engage_n = [0] * n_mini
 
         for s in signals:
             t   = (s.get("window_start_ms", 0) + s.get("window_end_ms", 0)) / 2.0
@@ -368,8 +396,12 @@ class TemporalPatternEngine:
             if st == "vocal_stress_score":
                 stress_trace[idx] = max(stress_trace[idx], s.get("value") or 0.0)
             elif st in ("attention_level", "facial_engagement"):
-                engage_trace[idx] = max(engage_trace[idx], s.get("confidence") or 0.0)
+                # Mean signed level (low labels pull it down), not a per-bucket
+                # count — more windows on camera is not more engagement.
+                engage_sum[idx] += _signed_engagement(s)
+                engage_n[idx] += 1
 
+        engage_trace = [engage_sum[i] / engage_n[i] if engage_n[i] else 0.0 for i in range(n_mini)]
         combined = [s * 1.2 - e * 0.8 for s, e in zip(stress_trace, engage_trace)]
         shift_buckets = max(1, int(SHIFT_WINDOW_MS / MINI_BUCKET_MS))
 
@@ -483,7 +515,7 @@ class TemporalPatternEngine:
                     if s.get("value_text") == "rate_elevated":
                         score += 0.6
                         n += 1
-                    elif s.get("value_text") == "rate_suppressed":
+                    elif s.get("value_text") == "rate_depressed":   # the label VOICE-RATE-01 emits
                         score -= 0.4
                         n += 1
                 elif st == "attention_level" and s.get("value_text") == "high_attention":

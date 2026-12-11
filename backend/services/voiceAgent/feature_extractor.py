@@ -23,6 +23,22 @@ logger = logging.getLogger("nexus.voice.features")
 WINDOW_SIZE_SEC = 5.0
 HOP_SIZE_SEC = 2.5  # 50% overlap
 
+# Pitch-tracker search range for speech. Speaking F0 sits roughly 65-500 Hz;
+# the old C7 ceiling (2093 Hz) let pYIN lock onto harmonics — on a low male
+# voice 15% of frames read as >1.6x the median (95th pct 1595 Hz vs 137 Hz
+# with a speech-range ceiling).
+F0_MIN_HZ = 65.0
+F0_MAX_HZ = 500.0
+
+# Speech rate is words over the speaker's speech in a RATE_SPAN_SEC span
+# centred on the window, and is not measured (0) with less than
+# MIN_RATE_SPEECH_SEC of speech in that span. A few words over a short stretch
+# give impossible rates (real call: a 0.86 s segment read 350 wpm, < 4 s up to
+# 467 wpm), and a single 5 s window holds ~14 words, so chance alone moves it
+# by ±25% and one in-turn pause reads as 36 wpm.
+RATE_SPAN_SEC = 10.0
+MIN_RATE_SPEECH_SEC = 4.0
+
 
 class VoiceFeatureExtractor:
     """Extract acoustic features from audio per speaker per time window."""
@@ -113,7 +129,8 @@ class VoiceFeatureExtractor:
 
             # Extract features
             features = self._extract_features(
-                speaker_audio, sr, win_segments, win_start_ms, win_end_ms
+                speaker_audio, sr, win_segments, win_start_ms, win_end_ms,
+                rate_segments=speaker_segments,
             )
 
             if features:
@@ -203,9 +220,14 @@ class VoiceFeatureExtractor:
     def _extract_features(
         self, audio: np.ndarray, sr: int,
         segments: list[dict],
-        win_start_ms: int, win_end_ms: int
+        win_start_ms: int, win_end_ms: int,
+        rate_segments: Optional[list[dict]] = None,
     ) -> Optional[dict]:
-        """Extract all acoustic features from an audio chunk."""
+        """
+        Extract all acoustic features from an audio chunk. `segments` are the
+        speaker's segments in the window; `rate_segments` (all the speaker's
+        segments) let the speech rate use the span around the window.
+        """
         if len(audio) < 512:
             return None
         
@@ -216,8 +238,8 @@ class VoiceFeatureExtractor:
         try:
             f0, voiced_flag, voiced_probs = librosa.pyin(
                 audio,
-                fmin=librosa.note_to_hz('C2'),   # ~65 Hz
-                fmax=librosa.note_to_hz('C7'),   # ~2093 Hz
+                fmin=F0_MIN_HZ,
+                fmax=F0_MAX_HZ,
                 sr=sr,
                 frame_length=2048,
                 hop_length=512
@@ -273,38 +295,33 @@ class VoiceFeatureExtractor:
         
         # ── Speech Rate (proxy) ──
         try:
-            # Proportion words by overlap fraction to avoid inflating WPM
-            # when a segment crosses the window boundary
-            window_words = 0.0
-            speaker_time_sec = 0.0
-            for s in segments:
-                seg_dur_ms = s["end_ms"] - s["start_ms"]
-                overlap_ms = min(s["end_ms"], win_end_ms) - max(s["start_ms"], win_start_ms)
-                if seg_dur_ms > 0 and overlap_ms > 0:
-                    frac = overlap_ms / seg_dur_ms
-                    window_words += len(s.get("text", "").split()) * frac
-                    speaker_time_sec += overlap_ms / 1000.0
-            
-            if speaker_time_sec > 0.5:
-                features["speech_rate_wpm"] = float(window_words / (speaker_time_sec / 60.0))
-            else:
-                features["speech_rate_wpm"] = 0.0
-            
+            window_words, speaker_time_sec = self._spoken_words(segments, win_start_ms, win_end_ms)
+            centre_ms = (win_start_ms + win_end_ms) // 2
+            half_ms = int(RATE_SPAN_SEC * 500)
+            span_words, span_sec = self._spoken_words(
+                rate_segments or segments, centre_ms - half_ms, centre_ms + half_ms,
+            )
+            features["speech_rate_wpm"] = (
+                float(span_words / (span_sec / 60.0)) if span_sec >= MIN_RATE_SPEECH_SEC else 0.0
+            )
+
             features["word_count"] = int(round(window_words))
             features["speaking_time_sec"] = float(speaker_time_sec)
-            
-            # Spectral flux as syllable rate proxy
+        except Exception as e:
+            logger.warning(f"Rate extraction failed: {e}")
+            features.update({"speech_rate_wpm": 0.0, "word_count": 0, "speaking_time_sec": 0.0})
+
+        # Spectral flux as syllable rate proxy — separate, so an audio-analysis
+        # failure cannot wipe the transcript-based rate above.
+        try:
             onset_env = librosa.onset.onset_strength(y=audio, sr=sr, hop_length=512)
             features["onset_rate"] = float(
                 len(librosa.onset.onset_detect(onset_envelope=onset_env, sr=sr, hop_length=512))
                 / (len(audio) / sr)
             )
         except Exception as e:
-            logger.warning(f"Rate extraction failed: {e}")
-            features.update({
-                "speech_rate_wpm": 0.0, "word_count": 0, 
-                "speaking_time_sec": 0.0, "onset_rate": 0.0
-            })
+            logger.warning(f"Onset-rate extraction failed: {e}")
+            features["onset_rate"] = 0.0
         
         # ── Voice Quality: Jitter & Shimmer ──
         try:
@@ -360,7 +377,7 @@ class VoiceFeatureExtractor:
         """
         if f0_voiced is None or len(f0_voiced) == 0:
             f0, voiced_flag, _ = librosa.pyin(
-                audio, fmin=65, fmax=600, sr=sr,
+                audio, fmin=F0_MIN_HZ, fmax=F0_MAX_HZ, sr=sr,
                 frame_length=2048, hop_length=512
             )
             f0_voiced = f0[voiced_flag] if voiced_flag is not None else f0[~np.isnan(f0)]
@@ -455,7 +472,27 @@ class VoiceFeatureExtractor:
             "max_pause_ms": int(max(pauses)) if pauses else 0,
             "pause_ratio": float(total_pause_ms / total_window_ms) if total_window_ms > 0 else 0.0,
         }
-    
+
+    @classmethod
+    def _spoken_words(cls, segments: list[dict], lo_ms: int, hi_ms: int) -> tuple[float, float]:
+        """
+        (words, seconds of segment time) inside [lo_ms, hi_ms). Words are counted
+        by their timestamps when the segment has them, otherwise prorated by
+        overlap (every stretch of an untimed turn gets the turn's average rate).
+        """
+        words, speech_ms = 0.0, 0
+        for s in segments:
+            seg_dur_ms = s["end_ms"] - s["start_ms"]
+            overlap_ms = min(s["end_ms"], hi_ms) - max(s["start_ms"], lo_ms)
+            if seg_dur_ms <= 0 or overlap_ms <= 0:
+                continue
+            speech_ms += overlap_ms
+            if any(w.get("start") is not None for w in (s.get("words") or [])):
+                words += len(cls._window_words(s, lo_ms, hi_ms)[0])
+            else:
+                words += len(s.get("text", "").split()) * (overlap_ms / seg_dur_ms)
+        return words, speech_ms / 1000.0
+
     @staticmethod
     def _window_words(
         seg: dict, win_start_ms: Optional[int], win_end_ms: Optional[int]
@@ -489,8 +526,18 @@ class VoiceFeatureExtractor:
         Each detected filler carries its own start_ms when word timings exist.
         """
         PRIMARY_FILLERS = {"um", "uh", "er", "ah", "uhm", "erm"}
-        SECONDARY_FILLERS = {"like", "you know", "i mean", "sort of", "kind of",
-                            "basically", "actually", "right", "okay so"}
+        # Two-word discourse markers (only bigrams are matched here; standalone
+        # "like" is handled below).
+        SECONDARY_FILLERS = {"you know", "i mean", "sort of", "kind of", "okay so"}
+        # "a kind of tool", "what sort of thing" — a noun phrase, not hedging.
+        NOUN_PHRASE_DETERMINERS = {"a", "an", "the", "this", "that", "what", "which",
+                                   "some", "any", "every", "one", "same", "different"}
+        # "I like it", "we'd like", "looks like" — verb or comparison, not a filler
+        # (unless commas set it off: "with you, like, um" is a filler).
+        LIKE_NOT_FILLER_AFTER = {"would", "looks", "sounds", "feels", "seems", "is", "was",
+                                 "i", "you", "we", "they", "he", "she", "i'd", "we'd",
+                                 "you'd", "they'd", "really", "just", "don't", "didn't",
+                                 "do", "does", "did", "look", "sound", "feel", "seem"}
 
         fillers_detected = []
         total_words = 0
@@ -519,8 +566,11 @@ class VoiceFeatureExtractor:
                         uh_count += 1
                 
                 # Check bigrams for secondary fillers
+                prev_word = words[i - 1].strip(".,!?;:'\"") if i > 0 else ""
                 if i < len(words) - 1:
                     bigram = f"{clean} {words[i+1].strip('.,!?;:')}"
+                    if bigram in ("kind of", "sort of") and prev_word in NOUN_PHRASE_DETERMINERS:
+                        bigram = ""
                     if bigram in SECONDARY_FILLERS:
                         fillers_detected.append({
                             "word": bigram,
@@ -528,20 +578,20 @@ class VoiceFeatureExtractor:
                             "segment_start_ms": seg.get("start_ms", 0),
                             "start_ms": word_ms[i],
                         })
-                        if "like" in bigram:
-                            like_count += 1
 
-                # Standalone "like" as filler (not comparative)
-                if clean == "like" and i > 0 and i < len(words) - 1:
-                    prev_word = words[i-1].strip(".,!?;:'\"")
-                    if prev_word not in {"would", "looks", "sounds", "feels", "seems", "is", "was"}:
-                        like_count += 1
-                        fillers_detected.append({
-                            "word": "like",
-                            "type": "discourse_marker",
-                            "segment_start_ms": seg.get("start_ms", 0),
-                            "start_ms": word_ms[i],
-                        })
+                # Standalone "like" as filler (not a verb or comparison)
+                # ", like" opens an aside; "I really like, some of it…" is a verb at a clause end.
+                comma_set_off = words[i - 1].endswith(",")
+                if clean == "like" and 0 < i < len(words) - 1 and (
+                    comma_set_off or prev_word not in LIKE_NOT_FILLER_AFTER
+                ):
+                    like_count += 1
+                    fillers_detected.append({
+                        "word": "like",
+                        "type": "discourse_marker",
+                        "segment_start_ms": seg.get("start_ms", 0),
+                        "start_ms": word_ms[i],
+                    })
 
         filler_count = len(fillers_detected)
         filler_rate_pct = (filler_count / total_words * 100) if total_words > 0 else 0.0

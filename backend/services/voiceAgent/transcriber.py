@@ -2561,7 +2561,8 @@ class Transcriber:
             prompt = (
                 f"You are a speaker diarization correction system analyzing a 2-person phone call.\n\n"
                 f"Below are {len(segments)} segments with MULTI-SIGNAL EVIDENCE CARDS.\n\n"
-                f"Context: {meeting_type}. Speaker_0=caller, Speaker_1=prospect.\n\n"
+                f"Context: {meeting_type}."
+                f"{' Speaker_0=caller, Speaker_1=prospect.' if meeting_type == 'sales_call' else ''}\n\n"
                 f"CONFIDENCE TIERS:\n"
                 f"- HIGH ({high_count} segments): Multiple acoustic signals agree. Almost certainly correct.\n"
                 f"- MEDIUM: Some agreement.\n"

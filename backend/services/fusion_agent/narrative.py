@@ -25,6 +25,8 @@ from collections import defaultdict
 from typing import Optional
 from dataclasses import asdict
 
+from .report_guard import build_report_guard
+
 logger = logging.getLogger("nexus.fusion.narrative")
 
 
@@ -152,6 +154,19 @@ async def generate_session_narrative(
                 analyses[spk] = {**fill[spk], "source": "rule_based"}
             report["speaker_analyses"] = analyses
             logger.info("Narrative: filled speaker_analyses for %s from rule-based profiles", missing)
+
+        # The model still breaks the evidence rules; enforce them in code.
+        guard = build_report_guard(
+            _language_labels(meeting_type),
+            arousal_similar=all(
+                _relative_arousal(s, voice_summary).startswith(("similar", "only"))
+                for s in voice_summary.get("per_speaker", {})
+            ),
+        )
+        report = guard.clean(report)
+        if guard.edits:
+            logger.info("Narrative guard edits: %s", dict(guard.edits))
+            report["guard_edits"] = dict(guard.edits)
         report["raw_response"] = main_raw
         return report
 
@@ -237,6 +252,39 @@ def _language_labels(meeting_type: str) -> tuple[str, str]:
         return "buying signals", "objections"
 
 
+# Facial-emotion keys described as the visible configuration — faces show
+# emotion only loosely (Barrett et al. 2019; Durán & Fernández-Dols 2021).
+_EXPRESSIONS: dict[str, str] = {
+    "happy": "smiling",
+    "angry": "brows lowered",
+    "sad": "lip corners down",
+    "surprised": "eyes widened",
+    "disgusted": "nose wrinkled",
+    "fearful": "eyes widened, inner brows raised",
+    "contempt": "one-sided lip raise",
+}
+
+
+def _expression(emotion: str) -> str:
+    return _EXPRESSIONS.get(emotion, emotion)
+
+
+# Average arousal scores closer than this (0–1 scale) are reported as similar.
+AROUSAL_SIMILAR_WITHIN: float = 0.05
+
+
+def _relative_arousal(speaker_id: str, voice_summary: dict) -> str:
+    """'similar to / higher than / lower than other speakers', decided here, not by the LLM."""
+    per = voice_summary.get("per_speaker", {})
+    others = [d.get("avg_stress", 0) for s, d in per.items() if s != speaker_id]
+    if not others:
+        return "only speaker"
+    gap = per.get(speaker_id, {}).get("avg_stress", 0) - sum(others) / len(others)
+    if abs(gap) < AROUSAL_SIMILAR_WITHIN:
+        return "similar to other speakers"
+    return f"{'higher' if gap > 0 else 'lower'} than other speakers by {abs(gap):.2f}"
+
+
 def _rule_based_speaker_analyses(
     speakers: list[str], voice_summary: dict, language_summary: dict, meeting_type: str = "sales_call",
 ) -> dict[str, dict]:
@@ -252,7 +300,7 @@ def _rule_based_speaker_analyses(
         profile_parts = []
         if vs.get("max_stress", 0) > 0.60:
             profile_parts.append(
-                f"Vocal stress peaked at {vs['max_stress']:.2f} during the session"
+                f"Vocal arousal peaked at {vs['max_stress']:.2f} during the session"
             )
         if ls.get("buying_signal_count", 0) > 0:
             profile_parts.append(f"used {ls['buying_signal_count']} {buy_label}")
@@ -263,7 +311,8 @@ def _rule_based_speaker_analyses(
             "behavioral_profile": ". ".join(profile_parts) if profile_parts
                 else "No notable behavioral patterns detected.",
             "voice_patterns": (
-                f"Avg stress {vs.get('avg_stress', 0):.2f}, "
+                f"Avg vocal arousal {vs.get('avg_stress', 0):.2f} "
+                f"({_relative_arousal(speaker_id, voice_summary)}), "
                 f"{vs.get('total_fillers', 0)} fillers, "
                 f"{vs.get('pitch_elevation_events', 0)} pitch elevation events."
             ) if vs else "",
@@ -340,23 +389,26 @@ def _build_context(
         lines.append(f"\n[{_display(speaker_id, name_map)}]")
         lines.append(f"  Baseline pitch: {data.get('baseline_f0_hz', 0)} Hz")
         lines.append(f"  Baseline speech rate: {data.get('baseline_rate_wpm', 0)} WPM")
-        lines.append(f"  Average stress: {data.get('avg_stress', 0):.3f}")
-        lines.append(f"  Maximum stress: {data.get('max_stress', 0):.3f}")
+        lines.append(
+            f"  Average vocal arousal: {data.get('avg_stress', 0):.3f} "
+            f"({_relative_arousal(speaker_id, voice_summary)})"
+        )
+        lines.append(f"  Maximum vocal arousal: {data.get('max_stress', 0):.3f}")
         lines.append(f"  Total fillers: {data.get('total_fillers', 0)}")
         lines.append(f"  Pitch elevations: {data.get('pitch_elevation_events', 0)}")
         tone_dist = data.get("tone_distribution", {})
         if tone_dist:
             lines.append(f"  Tone distribution: {json.dumps(tone_dist)}")
 
-    # Stress peaks
+    # Arousal peaks (voice summary key is still "stress_peaks")
     peaks = voice_summary.get("stress_peaks", [])
     if peaks:
-        lines.append("\nSTRESS PEAKS (top moments):")
+        lines.append("\nVOCAL AROUSAL PEAKS (top moments):")
         for p in peaks[:5]:
             time_s = p.get('time_ms', 0) / 1000
             lines.append(
                 f"  {time_s:.0f}s — {_display(p.get('speaker', '?'), name_map)}: "
-                f"stress={p.get('stress_score', 0):.3f}"
+                f"arousal={p.get('stress_score', 0):.3f}"
             )
 
     # ── Full transcript (raw) ─────────────────────────────────────────────────
@@ -372,10 +424,10 @@ def _build_context(
             if text:
                 lines.append(f"  [{m}:{s:02d}] {spk}: {text[:150]}")
 
-    # ── Voice stress peaks (raw) ──────────────────────────────────────────────
+    # ── Vocal arousal peaks (raw) ─────────────────────────────────────────────
     if peaks:
-        lines.append("\n=== VOICE STRESS PEAKS ===")
-        lines.append("(speaker — timestamp — stress score — baseline avg)")
+        lines.append("\n=== VOCAL AROUSAL PEAKS ===")
+        lines.append("(speaker — timestamp — arousal score — speaker's session avg)")
         for p in peaks[:15]:
             spk_id = p.get("speaker", "?")
             stress = p.get("stress_score", 0.0)
@@ -383,7 +435,7 @@ def _build_context(
             m, s = divmod(p.get("time_ms", 0) // 1000, 60)
             lines.append(
                 f"  {m}:{s:02d} — {_display(spk_id, name_map)}: "
-                f"stress={stress:.3f}  baseline={baseline:.3f}"
+                f"arousal={stress:.3f}  avg={baseline:.3f}"
             )
 
     # Video analysis per speaker
@@ -395,20 +447,20 @@ def _build_context(
             if data.get("dominant_emotion"):
                 conf = data.get("dominant_emotion_confidence", 0)
                 lines.append(
-                    f"  Dominant facial emotion: {data['dominant_emotion']} "
+                    f"  Most frequent facial expression: {_expression(data['dominant_emotion'])} "
                     f"(avg confidence={conf:.2f}, from {data.get('confident_emotion_windows', 0)} "
-                    f"confident of {data.get('emotion_windows', 0)} emotion readings)"
+                    f"confident of {data.get('emotion_windows', 0)} expression readings)"
                 )
             else:
                 lines.append(
-                    "  Dominant facial emotion: unclear — no consistent confident reading "
+                    "  Most frequent facial expression: unclear — no consistent confident reading "
                     f"({data.get('confident_emotion_windows', 0)} confident of "
                     f"{data.get('emotion_windows', 0)} readings)"
                 )
             if data.get("dominant_valence"):
                 lines.append(f"  Valence/arousal: {data['dominant_valence']}")
             if data.get("avg_facial_stress") is not None:
-                lines.append(f"  Avg facial stress: {data['avg_facial_stress']:.3f}")
+                lines.append(f"  Avg brow tension: {data['avg_facial_stress']:.3f}")
             if data.get("avg_facial_engagement") is not None:
                 lines.append(f"  Avg facial engagement: {data['avg_facial_engagement']:.3f}")
             if data.get("avg_gaze_on_screen_pct") is not None:
@@ -700,8 +752,9 @@ def _build_context(
         vs = voice_summary.get("per_speaker", {}).get(speaker_id, {})
         if vs:
             lines.append(
-                f"  VOICE: stress_avg={vs.get('avg_stress', 0):.2f}, "
-                f"stress_max={vs.get('max_stress', 0):.2f}, "
+                f"  VOICE: arousal_avg={vs.get('avg_stress', 0):.2f} "
+                f"({_relative_arousal(speaker_id, voice_summary)}), "
+                f"arousal_max={vs.get('max_stress', 0):.2f}, "
                 f"fillers={vs.get('total_fillers', 0)}, "
                 f"pitch_events={vs.get('pitch_elevation_events', 0)}"
             )
@@ -721,18 +774,16 @@ def _build_context(
         vid = (video_summary or {}).get("per_speaker", {}).get(speaker_id, {})
         if vid:
             emotion = vid.get("dominant_emotion")
-            emotion_text = (
-                f"{emotion} (confidence {vid.get('dominant_emotion_confidence') or 0:.2f})"
+            expression_text = (
+                f"{_expression(emotion)} (confidence {vid.get('dominant_emotion_confidence') or 0:.2f})"
                 if emotion else "unclear"
             )
             lines.append(f"  ON CAMERA: {_on_camera_text(vid)}")
             lines.append(
-                f"  FACE: emotion={emotion_text}, "
-                f"stress={(vid.get('avg_facial_stress') or 0):.2f}, "
+                f"  FACE: expression={expression_text}, "
+                f"brow_tension={(vid.get('avg_facial_stress') or 0):.2f}, "
                 f"engagement={(vid.get('avg_facial_engagement') or 0):.2f}"
             )
-        else:
-            lines.append("  ON CAMERA: not tracked — no facial or body-language evidence for this speaker")
             lines.append(
                 f"  GAZE: on_screen={(vid.get('avg_gaze_on_screen_pct') or 0):.0%}, "
                 f"breaks={vid.get('gaze_breaks', 0)}, "
@@ -741,9 +792,11 @@ def _build_context(
             lines.append(
                 f"  BODY: movement={(vid.get('avg_body_movement') or 0):.2f}, "
                 f"self_touch={vid.get('hand_near_face_events', 0)}, "
-                f"nods={vid.get('head_nods', 0)}, "
+                f"nods_while_listening={vid.get('head_nods', 0)}, "
                 f"shakes={vid.get('head_shakes', 0)}"
             )
+        else:
+            lines.append("  ON CAMERA: not tracked — no facial or body-language evidence for this speaker")
 
         cs = conversation_summary or {}
         dom_pct = cs.get("dominance", {}).get("per_speaker", {}).get(speaker_id, 0)
@@ -759,9 +812,10 @@ def _build_context(
             if delta > 0.25:
                 higher = "voice" if voice_stress > face_stress else "face"
                 lower = "face" if higher == "voice" else "voice"
+                labels = {"voice": "vocal arousal", "face": "brow tension"}
                 lines.append(
-                    f"  ⚡ INCONGRUENCE: {higher} stress "
-                    f"({max(voice_stress, face_stress):.2f}) vs {lower} "
+                    f"  ⚡ MISMATCH: {labels[higher]} "
+                    f"({max(voice_stress, face_stress):.2f}) vs {labels[lower]} "
                     f"({min(voice_stress, face_stress):.2f}) — delta {delta:.2f}"
                 )
 
@@ -896,17 +950,17 @@ def _build_main_prompt(context: str, meeting_type: str) -> tuple[str, str]:
 
     system_prompt = (
         "You are the NEXUS Behavioural Analysis System producing a post-session analysis report. "
-        "You analyse SIX modalities simultaneously: Voice (stress, tone, pace, fillers), "
-        "Language (sentiment, buying signals, objections, power), "
-        "Facial Expression (emotion, engagement, stress blendshapes), "
+        "You analyse SIX modalities simultaneously: Voice (arousal, tone, pace, fillers), "
+        "Language (sentiment, keyword phrases, power), "
+        "Facial Expression (expressions, engagement, brow tension), "
         "Body Language (posture, lean, gestures, self-touch, head nods/shakes), "
         "Gaze (screen contact, gaze breaks, blink rate), and "
         "Conversation Dynamics (turn-taking, dominance, rapport). "
         "You produce PROBABILISTIC INDICATORS, never binary determinations. "
         "Never claim to detect deception — only flag incongruence for human review. "
         "Maximum certainty for any claim is 'likely' or 'suggests' — never 'definitely'. "
-        "Cross-modal insights are the most valuable findings — especially when voice, language, "
-        "face, body, or gaze signals DISAGREE with each other (incongruence reveals hidden state). "
+        "Cross-modal insights are valuable when voice, language, face, body or gaze DISAGREE — "
+        "describe the disagreement and its timing; do not infer a hidden state from it. "
         "When VIDEO ANALYSIS data is present (facial, gaze, body), you MUST incorporate it into "
         "the executive summary, key moments, and cross-modal insights. Do not ignore body language "
         "or facial expression data even if voice/language data is richer. "
@@ -931,13 +985,25 @@ def _build_main_prompt(context: str, meeting_type: str) -> tuple[str, str]:
         "EVIDENCE RULES: "
         "(a) Cite facial, gaze, or body-language evidence for a speaker only at times inside that "
         "speaker's ON CAMERA ranges; outside them, describe that speaker from voice and language only. "
-        "(b) When a speaker's facial emotion is 'unclear', do not attribute any emotion to their face. "
+        "(b) When a speaker's facial expression is 'unclear', do not attribute any emotion to their face. "
         "(c) An objection listed as resolved in EXTRACTED ENTITIES must not be described as unresolved; "
         "keyword-matched concerns are possible concerns, not confirmed objections. "
-        "(d) Compare speakers only on the numbers given (e.g. stress_avg); do not call one speaker "
-        "more stressed when the averages are about the same. "
+        "(d) Compare speakers only with the comparison given in brackets after arousal_avg "
+        "(e.g. 'similar to other speakers'); never call one speaker more stressed or tense than "
+        "another when it says similar. "
         "(e) speaker_analyses must contain an entry for EVERY speaker in the CROSS-MODAL SPEAKER "
-        "PROFILES, even when evidence is thin — say so rather than omitting the speaker."
+        "PROFILES, even when evidence is thin — say so rather than omitting the speaker. "
+        "(f) Facial readings describe expressions, not feelings: write 'brows lowered' or 'smiling', "
+        "never 'angry', 'sad' or 'genuinely happy'. Faces show emotion only loosely. "
+        "(g) arousal is pitch, loudness and pace relative to the speaker's own normal; it rises with "
+        "stress, excitement or emphasis alike — do not present it as stress on its own. "
+        "(h) A mismatch between channels (e.g. voice vs face) is a mismatch only — never present it "
+        "as hiding, masking, suppression or deception. "
+        "(i) Self-touch, fidgeting and looking away are not evidence of anxiety, stress, discomfort or "
+        "deception — people differ hugely in how often they do them; report them as observed "
+        "behaviour only (e.g. 'touched their face several times'). "
+        f"(j) Call keyword phrases '{_language_labels(meeting_type)[0]}' and "
+        f"'{_language_labels(meeting_type)[1]}', as in the profiles."
     )
 
     # ── Content-type isolation instructions ──────────────────────────────────
@@ -1029,7 +1095,7 @@ Respond with a JSON object containing these fields:
     "Speaker_0": {{
       "role": "role if known",
       "behavioral_profile": "2-3 sentence narrative synthesising voice + language + video",
-      "voice_patterns": "one sentence on vocal stress, pace, fillers",
+      "voice_patterns": "one sentence on vocal arousal, pace, fillers",
       "body_language": "one sentence on posture, gestures, gaze (omit if no video data)",
       "key_moments": ["timestamp — description of notable moment"]
     }}

@@ -37,8 +37,8 @@ const SIGNAL_CONFIG: Record<string, SignalConfigEntry> = {
   },
   smile_type: {
     icon: "◗",
-    label: (s) => `Smile: ${s.value_text === "duchenne" ? "Genuine" : "Social"}`,
-    color: (s) => (s.value_text === "duchenne" ? "#10B981" : "#F59E0B"),
+    label: (s) => getSignalDisplay("smile_type", s.value_text || "").label,
+    color: (s) => getSignalDisplay("smile_type", s.value_text || "").color,
     category: "face",
   },
   facial_engagement: {

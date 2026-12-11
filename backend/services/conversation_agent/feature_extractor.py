@@ -25,6 +25,8 @@ import logging
 from collections import defaultdict
 from typing import Optional
 
+from shared.utils.interruptions import is_interruption
+
 logger = logging.getLogger("nexus.conversation.features")
 
 # Back-channel words/phrases (short affirmative responses)
@@ -53,9 +55,6 @@ QUESTION_PATTERNS = re.compile(
 
 # Continuation gap: same speaker consecutive segments within this gap = same turn
 CONTINUATION_GAP_MS = 2000
-
-# Interruption threshold: overlap must exceed this to count as interruption
-INTERRUPTION_OVERLAP_MS = 200
 
 # Back-channel constraints
 BACK_CHANNEL_MAX_WORDS = 3
@@ -283,6 +282,7 @@ class ConversationFeatureExtractor:
 
                 latencies = []
                 overlaps = []
+                gaps_after_question = []   # silent gaps (ms) before replies to a question
                 turn_exchanges = 0
                 qa_pairs = 0
 
@@ -307,6 +307,8 @@ class ConversationFeatureExtractor:
                     # Q→A pair: previous turn ends with question, next turn responds
                     if self._is_question(prev.get("text", "")):
                         qa_pairs += 1
+                        if latency >= 0:
+                            gaps_after_question.append(latency)
 
                 # Compute stats
                 latencies_positive = [l for l in latencies if l >= 0]
@@ -314,10 +316,23 @@ class ConversationFeatureExtractor:
                     sum(latencies) / len(latencies) if latencies else 0
                 )
                 median_latency = self._median(latencies) if latencies else 0
+                # Silent gaps only — overlaps are a different quantity (Heldner &
+                # Edlund 2010) and pulled the average down. Exactly 0 ms means the
+                # transcript abuts segments (no gap measured), not instant replies.
+                measured_gaps = [l for l in latencies_positive if l > 0]
+                gap_median = self._median(measured_gaps) if measured_gaps else 0
+                gap_spread = (
+                    1.4826 * self._median([abs(g - gap_median) for g in measured_gaps])
+                    if measured_gaps else 0
+                )
 
                 result[pair_key] = {
                     "response_latency_ms_avg": round(avg_latency, 1),
                     "response_latency_ms_median": round(median_latency, 1),
+                    "gap_ms_median": round(gap_median, 1),
+                    "gap_ms_spread": round(gap_spread, 1),
+                    "measured_gap_count": len(measured_gaps),
+                    "gaps_after_question_ms": [g for g in gaps_after_question if g > 0],
                     "turn_exchanges": turn_exchanges,
                     "overlap_count": len(overlaps),
                     "overlap_total_ms": sum(overlaps),
@@ -425,7 +440,7 @@ class ConversationFeatureExtractor:
         Count how many times this speaker interrupted others, and how many
         times others interrupted this speaker.
 
-        Interruption: B starts before A ends, with overlap > INTERRUPTION_OVERLAP_MS.
+        Interruption: B takes the floor from A (see shared.utils.interruptions).
         """
         interrupted_others = 0
         was_interrupted = 0
@@ -434,9 +449,8 @@ class ConversationFeatureExtractor:
             prev = turns[i - 1]
             curr = turns[i]
 
-            overlap = prev["end_ms"] - curr["start_ms"]
-            if overlap <= INTERRUPTION_OVERLAP_MS:
-                continue  # Not an interruption
+            if not is_interruption(prev, curr, backchannel_max_words=BACK_CHANNEL_MAX_WORDS):
+                continue
 
             if curr["speaker"] == speaker and prev["speaker"] != speaker:
                 interrupted_others += 1

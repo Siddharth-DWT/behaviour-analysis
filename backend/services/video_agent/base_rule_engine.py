@@ -3,7 +3,7 @@ Base class for all Video Agent rule engines.
 Provides the Signal factory (_make_signal) shared by Facial, Gaze, and Body engines.
 """
 from abc import ABC, abstractmethod
-from typing import Optional  # noqa: F401 — kept for callers that import it
+from typing import Optional
 
 from shared.models.signals import Signal
 
@@ -120,6 +120,69 @@ class BaseVideoRuleEngine(ABC):
             else:
                 runs.append([w])
         return runs
+
+    # ── Interpersonal synchrony against chance ────────────────────────────────
+    # Two people who each lean / look away often will "co-occur" by coincidence.
+    # Validated synchrony methods compare the observed coupling with surrogate
+    # pairings that keep each person's own rhythm but break the alignment
+    # (Schwartz et al. 2022: 5 s segments shuffled 50×). Here: circular shifts
+    # of the second person's events, at least SYNC_MIN_SHIFT_MS apart.
+    SYNC_SURROGATES: int = 50
+    SYNC_MIN_SHIFT_MS: int = 30_000
+    SYNC_PERCENTILE: float = 0.95
+
+    @staticmethod
+    def count_matches(events_a: list[tuple], events_b: list[tuple], align_ms: int) -> int:
+        """
+        Number of A events with a same-tag B event within ±align_ms.
+        Events are (start_ms, end_ms, tag), each list sorted by start.
+        O(A + B) with an advancing pointer.
+        """
+        matched, ptr = 0, 0
+        for a0, a1, tag in events_a:
+            while ptr < len(events_b) and events_b[ptr][1] < a0 - align_ms:
+                ptr += 1
+            for b0, _b1, b_tag in events_b[ptr:]:
+                if b0 > a1 + align_ms:
+                    break
+                if b_tag == tag:
+                    matched += 1
+                    break
+        return matched
+
+    @classmethod
+    def chance_matches(
+        cls, events_a: list[tuple], events_b: list[tuple], align_ms: int,
+        span: tuple[int, int],
+    ) -> Optional[list[int]]:
+        """
+        Match counts for SYNC_SURROGATES circular shifts of B over `span`.
+        None when the span is too short for shifts that break real alignment.
+        Seeded, so results are reproducible.
+        """
+        import random
+        t0, t1 = span
+        dur = t1 - t0
+        if dur < 3 * cls.SYNC_MIN_SHIFT_MS or not events_b:
+            return None
+        rng = random.Random(len(events_a) * 7919 + len(events_b))
+        counts = []
+        for _ in range(cls.SYNC_SURROGATES):
+            shift = rng.randint(cls.SYNC_MIN_SHIFT_MS, dur - cls.SYNC_MIN_SHIFT_MS)
+            shifted = sorted(
+                (t0 + (b0 - t0 + shift) % dur, t0 + (b0 - t0 + shift) % dur + (b1 - b0), tag)
+                for b0, b1, tag in events_b
+            )
+            counts.append(cls.count_matches(events_a, shifted, align_ms))
+        return counts
+
+    @classmethod
+    def beats_chance(cls, observed: int, surrogate_counts: Optional[list[int]]) -> bool:
+        """Observed count above the SYNC_PERCENTILE of the surrogate counts."""
+        if not surrogate_counts:
+            return False
+        ranked = sorted(surrogate_counts)
+        return observed > ranked[min(len(ranked) - 1, int(cls.SYNC_PERCENTILE * len(ranked)))]
 
     @staticmethod
     def _coords_for(windows) -> dict:

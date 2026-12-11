@@ -120,7 +120,10 @@ class ConversationRuleEngine:
 
         # Read content-type thresholds once; pass to rule methods below
         mono_per_min   = profile.get_threshold("CONVO-TURN-01", "monologue_per_min", 2.0) if profile else 2.0
-        delayed_ms     = profile.get_threshold("CONVO-LAT-01",  "delayed_ms",        1500.0) if profile else 1500.0
+        delayed_ms     = (
+            profile.get_threshold("CONVO-LAT-01", "delayed_ms", self.LATENCY_FLOOR_MS)
+            if profile else self.LATENCY_FLOOR_MS
+        )
         dom_pct        = profile.get_threshold("CONVO-DOM-01",  "expected_dominant_pct", 65.0) if profile else 65.0
         gini_low       = profile.get_threshold("CONVO-BAL-01",  "expected_gini_low",  0.0) if profile else 0.0
         gini_high      = profile.get_threshold("CONVO-BAL-01",  "expected_gini_high", 0.0) if profile else 0.0
@@ -215,15 +218,35 @@ class ConversationRuleEngine:
     # CONVO-LAT-01: Response Latency Pattern
     # ──────────────────────────────────────────────────────
 
+    # A reply is delayed only when slow for THIS pair (median + DELAY_Z × spread)
+    # and never below LATENCY_FLOOR_MS. Typical gaps are ~0.1-0.5 s across
+    # languages and media (Stivers et al. 2009; Heldner & Edlund 2010 gap median
+    # 318 ms; Reece et al. 2023 video median 380 ms); the pair explains far more
+    # timing variance than the individual (Cavalcanti & Skantze 2025: 0.415 vs
+    # 0.128). From ~700 ms dispreferred replies outnumber preferred ones after
+    # requests/offers/proposals (Kendrick & Torreira 2015, via Bögels et al. 2015);
+    # slower replies to questions are more often non-answers (Stivers et al. 2009).
+    LATENCY_FLOOR_MS: float = 700.0
+    DELAY_Z: float = 1.5
+    QUICK_GAP_MS: float = 200.0
+    # Timing alone is a weak cue — confidence grows with data, never past this.
+    LATENCY_MAX_CONFIDENCE: float = 0.60
+
     def _rule_response_latency(
         self, per_pair: dict, window_start_ms: int, window_end_ms: int,
-        delayed_ms: float = 1500.0,
+        delayed_ms: float = LATENCY_FLOOR_MS,
     ) -> list[dict]:
         """
-        Classify response latency pattern per speaker pair.
-        < 200ms → overlapping, 200-600ms → highly_engaged,
-        600-1500ms → normal, > 1500ms → delayed_responses.
-        Minimum 5 exchanges needed.
+        Classify the response-gap pattern per speaker pair from its silent gaps:
+          overlapping       — most speaker changes overlap
+          delayed_responses — the pair's typical gap exceeds the floor, or most
+                              replies to questions are slow for this pair
+          highly_engaged    — typical gap under QUICK_GAP_MS
+          normal            — otherwise
+        `delayed_ms` is the floor (content-type profiles may raise it).
+        Value = the pair's median silent gap (ms). Minimum 5 exchanges, and
+        most non-overlapping changes must have a measured (> 0 ms) gap —
+        transcripts that abut segments carry no gap timing, so no claim is made.
         """
         signals = []
 
@@ -231,26 +254,33 @@ class ConversationRuleEngine:
             exchanges = pair_data.get("turn_exchanges", 0)
             if exchanges < 5:
                 continue  # Insufficient data
+            measured = pair_data.get("measured_gap_count", 0)
+            silent_changes = exchanges - pair_data.get("overlap_count", 0)
+            if measured < 5 or measured * 2 < silent_changes:
+                continue  # Gap timing not measured by this transcript
 
-            avg_latency = pair_data.get("response_latency_ms_avg", 0)
+            gap_median = pair_data.get("gap_ms_median", 0)
+            limit = max(delayed_ms, gap_median + self.DELAY_Z * pair_data.get("gap_ms_spread", 0))
+            question_gaps = pair_data.get("gaps_after_question_ms", [])
+            slow_replies = sum(1 for g in question_gaps if g > limit)
+            overlap_share = pair_data.get("overlap_count", 0) / exchanges
 
-            if avg_latency < 200:
+            if overlap_share > 0.5:
                 label = "overlapping"
-                confidence = 0.60
-            elif avg_latency < 600:
-                label = "highly_engaged"
-                confidence = 0.65
-            elif avg_latency <= delayed_ms:
-                label = "normal"
-                confidence = 0.60
-            else:
+            elif gap_median > delayed_ms or (
+                len(question_gaps) >= 3 and slow_replies * 2 >= len(question_gaps)
+            ):
                 label = "delayed_responses"
-                confidence = min(0.55 + (avg_latency - delayed_ms) / 5000, 0.75)
+            elif gap_median < self.QUICK_GAP_MS:
+                label = "highly_engaged"
+            else:
+                label = "normal"
+            confidence = min(0.40 + 0.02 * exchanges, self.LATENCY_MAX_CONFIDENCE)
 
             signals.append(_make_signal(
                 speaker_id=pair_key,
                 signal_type="response_latency_pattern",
-                value=avg_latency,
+                value=gap_median,
                 value_text=label,
                 confidence=confidence,
                 window_start_ms=window_start_ms,
@@ -258,6 +288,12 @@ class ConversationRuleEngine:
                 metadata={
                     "rule": "CONVO-LAT-01",
                     "turn_exchanges": exchanges,
+                    "gap_median_ms": gap_median,
+                    "gap_spread_ms": pair_data.get("gap_ms_spread", 0),
+                    "delay_limit_ms": round(limit, 1),
+                    "replies_to_questions": len(question_gaps),
+                    "slow_replies_to_questions": slow_replies,
+                    "avg_latency_ms": pair_data.get("response_latency_ms_avg", 0),
                     "median_latency_ms": pair_data.get("response_latency_ms_median", 0),
                     "overlap_count": pair_data.get("overlap_count", 0),
                 },
@@ -303,6 +339,11 @@ class ConversationRuleEngine:
         )
 
         n_speakers = max(len(speakers), 1)
+        # A term nobody in the session produced (no interruptions / monologues /
+        # questions) says nothing about who dominates: everyone gets the fair
+        # share. Scoring it 0 removed 40% of the weight from every speaker and
+        # made a balanced two-person call read as two "passive" people.
+        fair_share = 1.0 / n_speakers
         for spk in speakers:
             data = per_speaker[spk]
 
@@ -316,19 +357,19 @@ class ConversationRuleEngine:
             # Interruption ratio: fraction of all interruptions made by this speaker
             int_count = data.get("interruption_count", 0)
             interruption_ratio = (
-                int_count / total_interruptions if total_interruptions > 0 else 0
+                int_count / total_interruptions if total_interruptions > 0 else fair_share
             )
 
             # Monologue ratio: fraction of all monologues by this speaker
             mono_count = data.get("monologue_count", 0)
             monologue_ratio = (
-                mono_count / total_monologues if total_monologues > 0 else 0
+                mono_count / total_monologues if total_monologues > 0 else fair_share
             )
 
             # Question ratio (inverse contributes to dominance)
             q_count = data.get("questions_asked", 0)
             question_ratio = (
-                q_count / total_questions if total_questions > 0 else 0
+                q_count / total_questions if total_questions > 0 else fair_share
             )
 
             # Shares are fractions of the whole room (fair share = 1/n). Rescale
@@ -498,15 +539,16 @@ class ConversationRuleEngine:
             # High backchannel = good rapport; cap at 1.0
             bc_freq = min(total_bc / max(exchanges, 1) * 2.0, 1.0)
 
-            # 2. Latency consistency (low variance = good rapport)
-            avg_latency = pair_data.get("response_latency_ms_avg", 0)
-            median_latency = pair_data.get("response_latency_ms_median", 0)
-            # If avg ~ median, variance is low → good consistency
-            if avg_latency > 0:
-                latency_ratio = min(median_latency, avg_latency) / max(median_latency, avg_latency, 1)
+            # 2. Latency consistency (low spread of measured silent gaps = steady
+            # rhythm). Neutral 0.5 when the transcript carries no gap timing
+            # (abutting segments) — the old mean/median ratio read that as 0.
+            measured = pair_data.get("measured_gap_count", 0)
+            silent_changes = exchanges - pair_data.get("overlap_count", 0)
+            gap_median = pair_data.get("gap_ms_median", 0)
+            if measured >= 5 and measured * 2 >= silent_changes and gap_median > 0:
+                latency_consistency = 1.0 - min(pair_data.get("gap_ms_spread", 0) / gap_median, 1.0)
             else:
-                latency_ratio = 0.5
-            latency_consistency = latency_ratio
+                latency_consistency = 0.5
 
             # 3. Turn balance between the pair
             turns_a = per_speaker.get(spk_a, {}).get("segment_count", 0)

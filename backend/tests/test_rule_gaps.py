@@ -28,7 +28,14 @@ def _compound_with_fake_c12():
     return eng
 
 
-def test_deception_cluster_gated_for_interview_and_interrogation():
+def test_deception_cluster_off_by_default():
+    out = _compound_with_fake_c12().evaluate("Speaker_0", [], [], [], [], 0, 1000,
+                                             profile=ContentTypeProfile("sales_call"))
+    assert not any(s["signal_type"] == "deception_cluster" for s in out)
+
+
+def test_deception_cluster_gated_for_interview_and_interrogation(monkeypatch):
+    monkeypatch.setattr("services.fusion_agent.compound_patterns.DECEPTION_CLUSTER_ENABLED", True)
     for ct in ("interview", "interrogation_video"):
         out = _compound_with_fake_c12().evaluate("Speaker_0", [], [], [], [], 0, 1000,
                                                  profile=ContentTypeProfile(ct))

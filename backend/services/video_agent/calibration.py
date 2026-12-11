@@ -12,7 +12,7 @@ Classes:
   FacialBaseline        — per-speaker facial / blendshape baseline (FACE-CAL-01)
   BodyBaseline          — per-speaker posture / movement baseline (BODY-CAL-01)
   GazeBaseline          — per-speaker gaze / blink baseline (GAZE-CAL-01)
-  VideoCalibrationModule — builds all three baselines from first N windows
+  VideoCalibrationModule — builds all three baselines ("session" or "opening" mode)
 """
 import logging
 from dataclasses import dataclass, field
@@ -41,6 +41,18 @@ DEFAULT_CAMERA_SCREEN_OFFSET_Y: float = 0.08   # normalised iris units
 # Pooled blink rates need this much observed face time to be meaningful
 # (a 2s window holds 0-2 blinks, i.e. 0/30/60 bpm — far too quantised alone).
 MIN_BLINK_OBSERVED_MIN: float = 0.25
+
+# 1.4826 × MAD estimates σ for normal data while ignoring outlying windows.
+MAD_TO_SIGMA: float = 1.4826
+
+
+def _centre(vals) -> float:
+    return float(np.median(np.asarray(vals, dtype=np.float32)))
+
+
+def _spread(vals) -> float:
+    arr = np.asarray(vals, dtype=np.float32)
+    return float(MAD_TO_SIGMA * np.median(np.abs(arr - np.median(arr))))
 
 
 def observed_blink_rate(
@@ -203,12 +215,16 @@ class GazeBaseline:
 
 class VideoCalibrationModule:
     """
-    Builds per-speaker FacialBaseline, BodyBaseline, and GazeBaseline
-    from the first N video windows.
+    Builds per-speaker FacialBaseline, BodyBaseline, and GazeBaseline.
 
     Mirrors VoiceAgent's CalibrationModule:
-      - Uses first CALIBRATION_TARGET_WINDOWS windows (≈ 90 seconds)
-      - Computes mean + std for all numeric features
+      - mode="session" (uploads, default): median + 1.4826·MAD over ALL the
+        person's windows. A conversation's opening (greetings, setup) is not
+        representative, and gaze / head movement depend on whether the person
+        is speaking or listening. The facial neutral comes from listening
+        windows when there are enough, because speech moves the lower face.
+      - mode="opening" (live calls): mean + std of the first
+        CALIBRATION_TARGET_WINDOWS windows (≈ 40 s).
       - Provides compute_delta / compute_sigma static helpers
 
     OOP principles:
@@ -223,19 +239,34 @@ class VideoCalibrationModule:
         session_id: str,
         windows: list[WindowFeatures],
         max_windows: int = CALIBRATION_TARGET_WINDOWS,
+        mode: str = "session",
     ) -> tuple[FacialBaseline, BodyBaseline, GazeBaseline]:
         """
-        Build all three baselines from the first max_windows windows.
+        Build all three baselines (see class docstring for the modes).
 
         Returns:
             (FacialBaseline, BodyBaseline, GazeBaseline) — always returns
             objects even with zero data (confidence will be 0.10).
         """
-        cal = windows[:max_windows]
-        facial = self._build_facial_baseline(speaker_id, session_id, cal)
-        body   = self._build_body_baseline(speaker_id, session_id, cal)
-        gaze   = self._build_gaze_baseline(speaker_id, session_id, cal)
+        robust = mode == "session"
+        cal = windows if robust else windows[:max_windows]
+        facial_wins = cal
+        if robust:
+            listening = [w for w in cal if not w.is_speaking]
+            if len(listening) >= CALIBRATION_TARGET_WINDOWS:
+                facial_wins = listening
+        facial = self._build_facial_baseline(speaker_id, session_id, facial_wins, robust)
+        body   = self._build_body_baseline(speaker_id, session_id, cal, robust)
+        gaze   = self._build_gaze_baseline(speaker_id, session_id, cal, robust)
         return facial, body, gaze
+
+    @staticmethod
+    def _stats(vals, robust: bool) -> tuple[float, float]:
+        """(centre, spread): median / MAD-σ when robust, else mean / std."""
+        if robust:
+            return _centre(vals), _spread(vals)
+        arr = np.asarray(vals, dtype=np.float32)
+        return float(np.mean(arr)), float(np.std(arr))
 
     # ── Private builders ────────────────────────────────────────────────────────
 
@@ -244,6 +275,7 @@ class VideoCalibrationModule:
         speaker_id: str,
         session_id: str,
         windows: list[WindowFeatures],
+        robust: bool = False,
     ) -> FacialBaseline:
         baseline = FacialBaseline(speaker_id=speaker_id, session_id=session_id)
 
@@ -258,24 +290,22 @@ class VideoCalibrationModule:
         for key in all_bs_keys:
             vals = [w.blendshapes_mean[key] for w in face_wins if key in w.blendshapes_mean]
             if vals:
-                arr = np.array(vals, dtype=np.float32)
-                baseline.blendshapes_neutral[key] = float(np.mean(arr))
-                baseline.blendshapes_std[key]     = float(np.std(arr))
+                baseline.blendshapes_neutral[key], baseline.blendshapes_std[key] = self._stats(vals, robust)
 
         # ── Head pose ──────────────────────────────────────────────────────────
-        pitches = np.array([w.head_pitch_mean for w in face_wins], dtype=np.float32)
-        yaws    = np.array([w.head_yaw_mean   for w in face_wins], dtype=np.float32)
-        rolls   = np.array([w.head_roll_mean  for w in face_wins], dtype=np.float32)
+        pitch_c, pitch_s = self._stats([w.head_pitch_mean for w in face_wins], robust)
+        yaw_c, yaw_s     = self._stats([w.head_yaw_mean   for w in face_wins], robust)
+        roll_c, roll_s   = self._stats([w.head_roll_mean  for w in face_wins], robust)
 
-        baseline.head_pitch_mean = float(np.mean(pitches))
-        baseline.head_pitch_std  = max(float(np.std(pitches)), 0.5)
-        baseline.head_yaw_mean   = float(np.mean(yaws))
-        baseline.head_yaw_std    = max(float(np.std(yaws)), 0.5)
-        baseline.head_roll_mean  = float(np.mean(rolls))
-        baseline.head_roll_std   = max(float(np.std(rolls)), 0.5)
-        baseline.head_pose_variance_baseline = float(
-            np.mean([w.head_pose_variance for w in face_wins])
-        )
+        baseline.head_pitch_mean = pitch_c
+        baseline.head_pitch_std  = max(pitch_s, 0.5)
+        baseline.head_yaw_mean   = yaw_c
+        baseline.head_yaw_std    = max(yaw_s, 0.5)
+        baseline.head_roll_mean  = roll_c
+        baseline.head_roll_std   = max(roll_s, 0.5)
+        baseline.head_pose_variance_baseline = self._stats(
+            [w.head_pose_variance for w in face_wins], robust
+        )[0]
 
         # ── Blink rate ─────────────────────────────────────────────────────────
         pooled_bpm = observed_blink_rate(face_wins)
@@ -286,7 +316,7 @@ class VideoCalibrationModule:
         # ── EAR (open-eye baseline) ─────────────────────────────────────────────
         ears = [w.ear_mean for w in face_wins if w.ear_mean > 0.15]
         if ears:
-            baseline.ear_mean = float(np.mean(ears))
+            baseline.ear_mean = self._stats(ears, robust)[0]
 
         baseline.update_confidence(len(face_wins))
         logger.info(
@@ -304,6 +334,7 @@ class VideoCalibrationModule:
         speaker_id: str,
         session_id: str,
         windows: list[WindowFeatures],
+        robust: bool = False,
     ) -> BodyBaseline:
         baseline = BodyBaseline(speaker_id=speaker_id, session_id=session_id)
 
@@ -313,19 +344,19 @@ class VideoCalibrationModule:
             baseline.update_confidence(0)
             return baseline
 
-        sh_angles = np.array([w.shoulder_angle_mean     for w in body_wins], dtype=np.float32)
-        sp_angles = np.array([w.spine_angle_mean         for w in body_wins], dtype=np.float32)
-        hs_dists  = np.array([w.head_shoulder_dist_mean  for w in body_wins], dtype=np.float32)
-        movements = np.array([w.body_movement_mean        for w in body_wins], dtype=np.float32)
+        sh_c, sh_s = self._stats([w.shoulder_angle_mean    for w in body_wins], robust)
+        sp_c, sp_s = self._stats([w.spine_angle_mean        for w in body_wins], robust)
+        hs_c, hs_s = self._stats([w.head_shoulder_dist_mean for w in body_wins], robust)
+        mv_c, mv_s = self._stats([w.body_movement_mean      for w in body_wins], robust)
 
-        baseline.shoulder_angle_mean     = float(np.mean(sh_angles))
-        baseline.shoulder_angle_std      = max(float(np.std(sh_angles)), 0.5)
-        baseline.spine_angle_mean        = float(np.mean(sp_angles))
-        baseline.spine_angle_std         = max(float(np.std(sp_angles)), 0.5)
-        baseline.head_shoulder_dist_mean = float(np.mean(hs_dists))
-        baseline.head_shoulder_dist_std  = max(float(np.std(hs_dists)), 0.005)
-        baseline.body_movement_mean      = float(np.mean(movements))
-        baseline.body_movement_std       = max(float(np.std(movements)), 0.001)
+        baseline.shoulder_angle_mean     = sh_c
+        baseline.shoulder_angle_std      = max(sh_s, 0.5)
+        baseline.spine_angle_mean        = sp_c
+        baseline.spine_angle_std         = max(sp_s, 0.5)
+        baseline.head_shoulder_dist_mean = hs_c
+        baseline.head_shoulder_dist_std  = max(hs_s, 0.005)
+        baseline.body_movement_mean      = mv_c
+        baseline.body_movement_std       = max(mv_s, 0.001)
 
         baseline.update_confidence(len(body_wins))
         logger.info(
@@ -341,6 +372,7 @@ class VideoCalibrationModule:
         speaker_id: str,
         session_id: str,
         windows: list[WindowFeatures],
+        robust: bool = False,
     ) -> GazeBaseline:
         baseline = GazeBaseline(speaker_id=speaker_id, session_id=session_id)
 
@@ -350,15 +382,14 @@ class VideoCalibrationModule:
             baseline.update_confidence(0)
             return baseline
 
-        # Camera-screen offset: mean gaze position during calibration is the
+        # Camera-screen offset: the person's typical gaze position is the
         # learned "looking at screen" anchor.  Rule engines correct raw gaze
         # values by subtracting this offset.
-        gx_vals = np.array([w.gaze_x_mean for w in gaze_wins], dtype=np.float32)
-        gy_vals = np.array([w.gaze_y_mean for w in gaze_wins], dtype=np.float32)
-        baseline.gaze_x_offset = float(np.mean(gx_vals))
-        baseline.gaze_y_offset = float(np.mean(gy_vals))
+        baseline.gaze_x_offset = self._stats([w.gaze_x_mean for w in gaze_wins], robust)[0]
+        baseline.gaze_y_offset = self._stats([w.gaze_y_mean for w in gaze_wins], robust)[0]
 
-        # Natural screen-engagement: mean gaze_on_screen_pct during calibration
+        # Natural screen-engagement (share of frames looking at the screen) is a
+        # proportion — keep the mean so brief look-aways count toward it.
         eng_vals = [w.gaze_on_screen_pct for w in gaze_wins]
         if eng_vals:
             baseline.screen_engagement_rate = float(np.mean(eng_vals))
@@ -372,9 +403,9 @@ class VideoCalibrationModule:
         gx_stds = [w.gaze_x_std for w in gaze_wins if w.gaze_x_std > 0]
         gy_stds = [w.gaze_y_std for w in gaze_wins if w.gaze_y_std > 0]
         if gx_stds:
-            baseline.gaze_x_std_mean = float(np.mean(gx_stds))
+            baseline.gaze_x_std_mean = self._stats(gx_stds, robust)[0]
         if gy_stds:
-            baseline.gaze_y_std_mean = float(np.mean(gy_stds))
+            baseline.gaze_y_std_mean = self._stats(gy_stds, robust)[0]
 
         baseline.update_confidence(len(gaze_wins))
         logger.info(

@@ -171,10 +171,16 @@ class BodyRuleEngine(BaseVideoRuleEngine):
     SHAKE_MIN_REVERSALS  = 2
     SHAKE_MIN_SWING_DEG  = 4.0    # yaw estimates are noisier than pitch
     SHAKE_VELOCITY_MIN   = 20.0   # degrees/s peak yaw velocity for shake
+    # Reversals per second above this (3 full nod/shake cycles a second) are
+    # tracker jitter, not a head gesture. Real call: 33 of 47 "nods" read
+    # 6.7-15 reversals/s, while the same face measured on full frames held a
+    # steady pitch (6.2-8.3° over a window recorded with 18 reversals); a face
+    # crop shifted 0.15 face-widths moves estimated pitch 3°.
+    MAX_GESTURE_REVERSALS_PER_S = 6.0
 
     # Posture
     SPINE_SLUMP_THRESHOLD   = 10.0   # degrees forward lean from baseline = slumped
-    SPINE_UPRIGHT_THRESHOLD = -5.0   # degrees more upright than baseline = power posture
+    SPINE_UPRIGHT_THRESHOLD = -5.0   # degrees more upright than baseline
     SHOULDER_ASYMM_THRESHOLD = 8.0   # shoulder angle std within window > this = tension (was 5.0)
 
     # Lean
@@ -332,10 +338,14 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         Head nod (pitch oscillation) and head shake (yaw oscillation) detection.
         np.diff gives frame-to-frame velocity; zero-crossing count gives frequency.
         Navarro 2008: ≥2 direction reversals with velocity > 15°/s = meaningful nod.
+
+        Only while the person is NOT speaking: a speaker's head moves in ~90% of
+        frames, tracking stress and rhythm of their own speech (Hadar et al. 1983,
+        via Tiede et al. 2019), so nods then mark emphasis, not agreement.
         """
         signals: list[dict] = []
 
-        if len(w.head_pitch_seq) < 4:
+        if w.is_speaking or len(w.head_pitch_seq) < 4:
             return signals
 
         # Velocity from real frame spacing: a dropped detection doubles the gap,
@@ -356,10 +366,13 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         peak_pitch_vel = max((abs(v) for v in pitch_vel), default=0.0)
         peak_yaw_vel   = max((abs(v) for v in yaw_vel), default=0.0)
 
+        window_s = max((w.window_end_ms - w.window_start_ms) / 1000.0, 1e-3)
         nod_fires   = (pitch_crossings >= self.NOD_MIN_REVERSALS
-                       and peak_pitch_vel >= self.NOD_VELOCITY_MIN)
+                       and peak_pitch_vel >= self.NOD_VELOCITY_MIN
+                       and pitch_crossings / window_s <= self.MAX_GESTURE_REVERSALS_PER_S)
         shake_fires = (yaw_crossings >= self.SHAKE_MIN_REVERSALS
-                       and peak_yaw_vel >= self.SHAKE_VELOCITY_MIN)
+                       and peak_yaw_vel >= self.SHAKE_VELOCITY_MIN
+                       and yaw_crossings / window_s <= self.MAX_GESTURE_REVERSALS_PER_S)
 
         # ── Mutual exclusion: a person cannot agree AND disagree simultaneously ──
         # When both nod and shake qualify, head is moving in all directions (general
@@ -424,7 +437,10 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         """
         Spine angle deviation from baseline.
         Forward slump > 10° = low confidence / fatigue (Pease 2004).
-        More upright > 5° = dominance / power posture (Mehrabian 1972).
+        More upright > 5° than this person's baseline — a posture change only.
+        The "power posture" reading is not supported: hormonal effects failed
+        four replications (Metzler & Grèzes 2019); the label key
+        "upright_power_posture" is kept for compatibility.
         Shoulder asymmetry std within window > 5° = tension.
         """
         signals: list[dict] = []
@@ -1386,7 +1402,10 @@ class BodyRuleEngine(BaseVideoRuleEngine):
         BODY-MIRROR-01 (EXPERIMENTAL): synchronized lean direction between speakers.
         When two speakers lean the same direction within 5s, it suggests rapport
         through postural mirroring (Chartrand & Bargh 1999 — Chameleon Effect).
-        Cap 0.25 — experimental, lean estimation from head-shoulder distance is noisy.
+        Cap 0.25 — experimental, lean estimation from head-shoulder distance is noisy;
+        the rapport link is fragile (Rennung & Göritz 2016: g = 0.07 with a
+        blinded experimenter). Fires only when the matches beat chance
+        (BaseVideoRuleEngine.chance_matches).
 
         DSA: sorted windows + advancing pointer → O(A + B) per pair.
         """
@@ -1425,38 +1444,29 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                 if not wins_a or not wins_b:
                     continue
 
-                mirror_events: list[tuple[int, int]] = []
-                eligible_a = 0
-                ptr_b = 0
-
-                for wa in wins_a:
-                    dir_a = _lean_dir(wa, bl_a)
-                    if dir_a is None:
-                        continue
-                    eligible_a += 1
-                    while (ptr_b < len(wins_b)
-                           and wins_b[ptr_b].window_end_ms
-                           < wa.window_start_ms - self.MIRROR_ALIGN_MS):
-                        ptr_b += 1
-                    for wb in wins_b[ptr_b:]:
-                        if wb.window_start_ms > wa.window_end_ms + self.MIRROR_ALIGN_MS:
-                            break
-                        if _lean_dir(wb, bl_b) == dir_a:
-                            mirror_events.append((
-                                min(wa.window_start_ms, wb.window_start_ms),
-                                max(wa.window_end_ms,   wb.window_end_ms),
-                            ))
-                            break
-
-                if len(mirror_events) < self.MIRROR_MIN_EVENTS:
+                leans_a = [
+                    (w.window_start_ms, w.window_end_ms, d)
+                    for w in wins_a if (d := _lean_dir(w, bl_a)) is not None
+                ]
+                leans_b = [
+                    (w.window_start_ms, w.window_end_ms, d)
+                    for w in wins_b if (d := _lean_dir(w, bl_b)) is not None
+                ]
+                matched = self.count_matches(leans_a, leans_b, self.MIRROR_ALIGN_MS)
+                if matched < self.MIRROR_MIN_EVENTS:
                     continue
-
-                mirror_rate = len(mirror_events) / max(eligible_a, 1)
-                confidence  = min(mirror_rate * 0.8, 0.25)  # hard cap 0.25
 
                 all_wins    = wins_a + wins_b
                 session_start = min(w.window_start_ms for w in all_wins)
                 session_end   = max(w.window_end_ms   for w in all_wins)
+                chance = self.chance_matches(
+                    leans_a, leans_b, self.MIRROR_ALIGN_MS, (session_start, session_end),
+                )
+                if chance is None or not self.beats_chance(matched, chance):
+                    continue
+
+                mirror_rate = matched / max(len(leans_a), 1)
+                confidence  = min(mirror_rate * 0.8, 0.25)  # hard cap 0.25
 
                 for sp, sp_wins in ((sp_a, wins_a), (sp_b, wins_b)):
                     signals.append(self._make_signal(
@@ -1471,7 +1481,8 @@ class BodyRuleEngine(BaseVideoRuleEngine):
                         metadata={
                             **self._coords_for(sp_wins),   # each member's own face
                             "pair": f"{sp_a}+{sp_b}",
-                            "mirror_event_count": len(mirror_events),
+                            "mirror_event_count": matched,
+                            "chance_event_count": round(sum(chance) / len(chance), 2),
                             "mirror_rate": round(mirror_rate, 4),
                             "experimental": True,
                         },

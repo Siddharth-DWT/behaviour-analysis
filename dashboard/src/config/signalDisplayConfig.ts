@@ -168,8 +168,8 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
     icon: '↩️', color: '#F59E0B', category: 'body', priority: 1,
   },
   'posture:upright_power_posture': {
-    label: 'Authoritative',
-    description: 'Straight spine, open chest — projecting confidence and control',
+    label: 'More Upright',
+    description: 'Sitting more upright than this person usually does — a posture change, not a sign of power',
     icon: '🏛️', color: '#10B981', category: 'body', priority: 2,
   },
   'posture:forward_slump': {
@@ -180,8 +180,8 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
 
   // ── Head gestures ────────────────────────────────────────────────────────────
   'head_nod': {
-    label: 'Agreeing',
-    description: 'Nodding while listening — agreement or encouragement to continue',
+    label: 'Nodding',
+    description: 'Nodding while listening — often a backchannel or agreement; nods during their own speech are not counted',
     icon: '✅', color: '#10B981', category: 'body', priority: 1,
   },
   'head_shake': {
@@ -229,39 +229,44 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
     icon: '😣', color: '#EF4444', category: 'face', priority: 1,
   },
   'facial_emotion:happy': {
-    label: 'Positive',
-    description: 'Genuine positive expression detected',
+    label: 'Smiling Face',
+    description: 'Smile configuration (lip corners up, cheeks raised) — faces show emotion only loosely, so this is not proof of happiness',
     icon: '😊', color: '#10B981', category: 'face', priority: 2,
   },
   'facial_emotion:angry': {
-    label: 'Frustrated',
-    description: 'Anger visible in facial expression — furrowed brow, tightened jaw',
+    label: 'Brows Lowered',
+    description: 'Lowered brows / pressed lips — also common with concentration or effort; not proof of anger',
     icon: '😠', color: '#EF4444', category: 'face', priority: 1,
   },
   'facial_emotion:sad': {
-    label: 'Discouraged',
-    description: 'Sadness visible — downturned mouth, lowered brow',
+    label: 'Lip Corners Down',
+    description: 'Downturned mouth / raised inner brows — not proof of sadness',
     icon: '😔', color: '#EF4444', category: 'face', priority: 2,
   },
   'facial_emotion:surprised': {
-    label: 'Surprised',
-    description: 'Unexpected reaction — raised eyebrows, widened eyes',
+    label: 'Eyes Widened',
+    description: 'Raised eyebrows and widened eyes — a reaction, not necessarily surprise',
     icon: '😲', color: '#F59E0B', category: 'face', priority: 2,
   },
   'facial_emotion:disgusted': {
-    label: 'Put Off',
-    description: 'Negative visceral reaction — nose wrinkle, upper lip raise',
+    label: 'Nose Wrinkled',
+    description: 'Nose wrinkle / upper lip raise — can also come from squinting at the screen',
     icon: '😒', color: '#EF4444', category: 'face', priority: 1,
   },
   'smile_type:duchenne': {
-    label: 'Genuinely Happy',
-    description: 'Real smile — eyes crinkle at the corners, authentic positive reaction',
+    label: 'Eye-Crinkle Smile',
+    description: 'Smile with eye constriction — a stronger smile; posed smiles show it too, so it does not mean the smile is genuine',
     icon: '😄', color: '#10B981', category: 'face', priority: 1,
   },
   'smile_type:social': {
-    label: 'Polite Smile',
-    description: "Mouth-only smile — being socially appropriate but not genuinely happy",
+    label: 'Mouth Smile',
+    description: 'Smile without eye constriction — not evidence that the person is insincere',
     icon: '🙂', color: '#F59E0B', category: 'face', priority: 2,
+  },
+  'smile_type:smile': {
+    label: 'Smile',
+    description: 'Lip corners raised — eye constriction could not be measured for this face',
+    icon: '🙂', color: '#10B981', category: 'face', priority: 2,
   },
   'facial_engagement:high_engagement': {
     label: 'Expressive',
@@ -359,8 +364,8 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
 
   // ── Voice signals ─────────────────────────────────────────────────────────────
   'vocal_stress_score': {
-    label: 'Voice Stress',
-    description: 'Elevated vocal tension — pitch instability and tremor detected in speech',
+    label: 'Vocal Arousal',
+    description: "Pitch, loudness and pace raised compared with this speaker's normal — rises with stress but also with excitement or emphasis",
     icon: '📈', color: '#EF4444', category: 'voice', priority: 1,
   },
   'filler_detection:elevated_fillers': {
@@ -517,8 +522,8 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
     icon: '🔕', color: '#EF4444', category: 'pattern', priority: 1,
   },
   'emotional_suppression': {
-    label: 'Suppressing Emotions',
-    description: 'Holding back a visible reaction — stress present but being masked',
+    label: 'High Arousal, Calm Delivery',
+    description: 'Raised vocal arousal while other channels stay calm — describes a pattern, not concealment',
     icon: '🎭', color: '#F59E0B', category: 'pattern', priority: 1,
   },
   'decision_engagement': {
@@ -542,8 +547,8 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
     icon: '🌡️', color: '#EF4444', category: 'pattern', priority: 1,
   },
   'deception_cluster': {
-    label: 'Inconsistency Detected',
-    description: 'Multiple channels contradict — requires review (NOT a lie detector, just unusual pattern)',
+    label: 'Inconsistency (Exploratory)',
+    description: 'Several cues co-occur — exploratory only; behavioural cues cannot detect lying (people score ~54%)',
     icon: '⚠️', color: '#EF4444', category: 'pattern', priority: 1,
   },
   'rapport_building': {
@@ -558,7 +563,7 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
   },
   'verbal_nonverbal_discordance': {
     label: 'Words vs Body Mismatch',
-    description: "What they're saying doesn't match how they look — voice and face tell different stories",
+    description: 'Positive words while face, voice or gaze look tense — a mismatch, not evidence of hiding anything',
     icon: '🔀', color: '#F59E0B', category: 'pattern', priority: 1,
   },
   'credibility_assessment:credibility_concern': {
@@ -582,13 +587,13 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
     icon: '🚀', color: '#10B981', category: 'pattern', priority: 1,
   },
   'tone_face_masking': {
-    label: 'Masking',
-    description: "Voice tone doesn't match facial expression — putting on a performance",
+    label: 'Tone/Face Mismatch',
+    description: 'Positive-sounding voice while the face shows a negative configuration — a mismatch only, not evidence of masking',
     icon: '🎭', color: '#F59E0B', category: 'pattern', priority: 1,
   },
   'stress_suppression': {
-    label: 'Hiding Stress',
-    description: 'Voice sounds calm but face shows tension — actively suppressing visible stress',
+    label: 'Tense Voice, Calm Face',
+    description: 'Vocal arousal raised while the face looks calm — describes a mismatch, not suppression',
     icon: '🫣', color: '#F59E0B', category: 'pattern', priority: 1,
   },
 
@@ -647,12 +652,12 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
   // ── Laughter (FACE-LAUGH-01) ─────────────────────────────────────────────────
   'laughter:genuine_laughter': {
     label: 'Laughing',
-    description: 'Genuine laughter — jaw oscillation + genuine eye crinkle (AU6+AU12). Real amusement.',
+    description: 'Laughter with eye constriction (jaw movement + smile + cheek raise)',
     icon: '😂', color: '#10B981', category: 'face', priority: 1,
   },
   'laughter:open_mouth_smile': {
     label: 'Big Smile',
-    description: 'Wide open smile without the genuine eye crinkle — positive but not full laughter.',
+    description: 'Wide open smile without eye constriction',
     icon: '😄', color: '#F59E0B', category: 'face', priority: 2,
   },
   'laughter': {
@@ -770,33 +775,33 @@ const SIGNAL_MAP: Record<string, SignalDisplay> = {
 
   // ── Voice-face alignment (FUSION-15) ─────────────────────────────────────────
   'voice_face_alignment:congruent': {
-    label: 'Authentic',
-    description: 'Voice and face are saying the same thing — genuine, unmanaged expression',
+    label: 'Voice & Face Agree',
+    description: 'Voice and face point the same way',
     icon: '✅', color: '#10B981', category: 'pattern', priority: 2,
   },
   'voice_face_alignment:voice_positive_face_negative': {
-    label: 'Forced Positivity',
-    description: 'Voice sounds upbeat but face shows negative emotion — putting on a front',
+    label: 'Upbeat Voice, Negative Face',
+    description: 'Voice sounds upbeat while the face shows a negative configuration — a mismatch only',
     icon: '🎭', color: '#EF4444', category: 'pattern', priority: 1,
   },
   'voice_face_alignment:voice_negative_face_positive': {
-    label: 'Polite Masking',
-    description: 'Voice sounds tense or negative but face is smiling — suppressing a reaction',
+    label: 'Tense Voice, Smiling Face',
+    description: 'Voice sounds tense while the face smiles — a mismatch only',
     icon: '😬', color: '#F59E0B', category: 'pattern', priority: 1,
   },
   'voice_face_alignment:voice_stressed_face_calm': {
-    label: 'Hidden Stress',
-    description: 'Voice shows stress markers but face is composed — controlling visible reaction',
+    label: 'Stressed Voice, Calm Face',
+    description: 'Vocal arousal raised while the face looks composed — a mismatch only',
     icon: '🫣', color: '#F59E0B', category: 'pattern', priority: 1,
   },
   'voice_face_alignment:voice_calm_face_stressed': {
-    label: 'Face Leaking',
-    description: 'Voice sounds calm but face shows tension — stress leaking through facial expression',
+    label: 'Calm Voice, Tense Face',
+    description: 'Voice sounds calm while the face looks tense — a mismatch only',
     icon: '😰', color: '#EF4444', category: 'pattern', priority: 1,
   },
   'voice_face_alignment:energy_mismatch': {
     label: 'Energy Mismatch',
-    description: 'Voice energy level does not match facial engagement — one channel is suppressed',
+    description: 'Voice energy does not match facial engagement',
     icon: '⚡', color: '#F59E0B', category: 'pattern', priority: 2,
   },
   'voice_face_alignment': {

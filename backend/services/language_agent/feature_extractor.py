@@ -161,6 +161,30 @@ def _predict_sentiment_local(texts: list[str]) -> list[dict | None]:
     return [None] * len(texts)
 
 
+def _signed_strength(result: dict) -> float:
+    """
+    Local classifier result → signed strength in [-1, 1]. The winning-class
+    probability is 0.5–1.0; rescaling to 0–1 makes the neutral band reachable
+    (the raw probability was never below 0.4, so nothing was ever neutral).
+    """
+    strength = max(0.0, (result["score"] - 0.5) * 2.0)
+    return strength if result["label"] == "POSITIVE" else -strength
+
+
+def _parse_score_lines(text: str, limit: int) -> list[float]:
+    """
+    Scores from a one-score-per-line LLM reply ("1. 0.5\\n2. -0.3"). A leading
+    item number is dropped — a bare-number search read "1" and "2" as scores.
+    """
+    import re
+    scores: list[float] = []
+    for line in text.splitlines():
+        m = re.search(r"-?\d*\.?\d+", re.sub(r"^\s*\d+[.)]\s+", "", line))
+        if m:
+            scores.append(float(m.group()))
+    return scores[:limit]
+
+
 # ═══════════════════════════════════════════════════════════════
 # Buying Signal Patterns — Rackham 1988 (SPIN Selling, 35K calls)
 # ═══════════════════════════════════════════════════════════════
@@ -520,13 +544,7 @@ class LanguageFeatureExtractor:
                         except json.JSONDecodeError:
                             pass
                 if scores is None:
-                    import re
-                    floats = re.findall(r"-?\d*\.?\d+", text)
-                    if floats:
-                        try:
-                            scores = [float(f) for f in floats[:len(batch)]]
-                        except ValueError:
-                            scores = None
+                    scores = _parse_score_lines(text, len(batch)) or None
 
                 if not isinstance(scores, list):
                     logger.warning(f"LLM returned non-array sentiment: {text[:100]}")
@@ -584,9 +602,7 @@ class LanguageFeatureExtractor:
             for idx, result in zip(valid_indices, model_results):
                 if result is None:
                     continue
-                label = result["label"]
-                raw = result["score"]
-                signed = raw if label == "POSITIVE" else -raw
+                signed = _signed_strength(result)
                 if abs(signed) < 0.4:
                     output[idx] = {"label": "NEUTRAL", "score": 0.0}
                 else:
@@ -704,9 +720,7 @@ class LanguageFeatureExtractor:
             for idx, result in zip(valid_indices, model_results):
                 if result is None:
                     continue
-                label = result["label"]
-                raw = result["score"]
-                signed = raw if label == "POSITIVE" else -raw
+                signed = _signed_strength(result)
                 if abs(signed) < 0.4:
                     output[idx] = {"label": "NEUTRAL", "score": 0.0}
                 else:
@@ -799,13 +813,7 @@ class LanguageFeatureExtractor:
                         except json.JSONDecodeError:
                             pass
                 if scores is None:
-                    import re
-                    floats = re.findall(r"-?\d*\.?\d+", text)
-                    if floats:
-                        try:
-                            scores = [float(f) for f in floats[:len(batch)]]
-                        except ValueError:
-                            scores = None
+                    scores = _parse_score_lines(text, len(batch)) or None
 
                 if not isinstance(scores, list):
                     logger.warning(f"LLM returned non-array sentiment: {text[:100]}")

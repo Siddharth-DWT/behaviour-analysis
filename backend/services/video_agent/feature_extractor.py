@@ -5548,18 +5548,26 @@ class VideoFeatureExtractor:
     @staticmethod
     def _matrix_to_euler(mat: np.ndarray) -> tuple[float, float, float]:
         """
-        Extract pitch, yaw, roll (degrees) from a 4×4 homogeneous rotation matrix.
+        Extract pitch, yaw, roll (degrees) from a 4×4 homogeneous rotation matrix
+        (MediaPipe face frame: x right, y up, z toward the camera), as
+        R = Rz(roll)·Ry(yaw)·Rx(pitch). Pitch is the nod (about x, + = down),
+        yaw the turn (about y), roll the sideways tilt (about z).
         Handles gimbal-lock singularity when |r[2,0]| ≈ 1.
+
+        These were returned in the wrong slots (pitch = turn, roll = nod): on a
+        real call, looking down at a desk read "roll" 14-19° vs 3-8° facing the
+        camera while "pitch" stayed within ±7° — so nods were detected from
+        head turns and the "pitch" baseline never saw looking down.
         """
         r = mat[:3, :3]
         r20 = float(np.clip(r[2, 0], -1.0, 1.0))
-        pitch = float(np.degrees(np.arcsin(-r20)))
+        yaw = float(np.degrees(np.arcsin(-r20)))
         if abs(r20) < 0.99999:
-            yaw  = float(np.degrees(np.arctan2(r[1, 0], r[0, 0])))
-            roll = float(np.degrees(np.arctan2(r[2, 1], r[2, 2])))
+            roll  = float(np.degrees(np.arctan2(r[1, 0], r[0, 0])))
+            pitch = float(np.degrees(np.arctan2(r[2, 1], r[2, 2])))
         else:
-            yaw  = float(np.degrees(np.arctan2(-r[0, 1], r[1, 1])))
-            roll = 0.0
+            roll  = float(np.degrees(np.arctan2(-r[0, 1], r[1, 1])))
+            pitch = 0.0
         return pitch, yaw, roll
 
     @staticmethod

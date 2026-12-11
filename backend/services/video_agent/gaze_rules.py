@@ -331,10 +331,11 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         Argyle (1972): people gaze ~75% while listening, ~40% while speaking.
         Thresholds are adjusted so normal speaking gaze-away is not flagged.
 
-        In the current single-camera architecture, SpeakerFaceMapper assigns each
-        window to the dominant speaker (the one talking), so is_speaking is always
-        True for windows in windows_by_speaker. The split is kept in the code to
-        support future multi-camera / full-session-face-tracking.
+        is_speaking comes from SpeakerFaceMapper: the face's confidently linked
+        speaker holds the floor (diarisation) for >50% of the window; faces
+        without a confident link are treated as listening. People look away more
+        while thinking and speaking than while listening (Doherty-Sneddon &
+        Phelps 2005; Ho et al. 2015), hence the split.
 
         Speaking norms: 30-60% screen time normal → flag below 25%
         Listening norms: 55-80% screen time normal → flag below 40%
@@ -497,7 +498,8 @@ class GazeRuleEngine(BaseVideoRuleEngine):
         GAZE-SYNC-01 (EXPERIMENTAL): synchronized gaze breaks across speakers.
         When multiple participants look away simultaneously it suggests shared
         distraction or mutual disengagement (Sellen et al. 1992).
-        Cap 0.40 — experimental, too many confounders.
+        Cap 0.40 — experimental, too many confounders. Fires only when the
+        co-occurrences beat chance (BaseVideoRuleEngine.chance_matches).
 
         DSA: sorted windows + advancing pointer → O(A + B) per pair.
         """
@@ -525,33 +527,27 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                 if not wins_a or not wins_b:
                     continue
 
-                sync_events: list[tuple[int, int]] = []
-                ptr_b = 0
-                for wa in wins_a:
-                    if wa.gaze_on_screen_pct >= self.GAZE_OFF_THRESHOLD:
-                        continue
-                    # Advance pointer past windows that ended too early
-                    while (ptr_b < len(wins_b)
-                           and wins_b[ptr_b].window_end_ms
-                           < wa.window_start_ms - self.SYNC_ALIGN_MS):
-                        ptr_b += 1
-                    for wb in wins_b[ptr_b:]:
-                        if wb.window_start_ms > wa.window_end_ms + self.SYNC_ALIGN_MS:
-                            break
-                        if wb.gaze_on_screen_pct < self.GAZE_OFF_THRESHOLD:
-                            sync_events.append((
-                                min(wa.window_start_ms, wb.window_start_ms),
-                                max(wa.window_end_ms,   wb.window_end_ms),
-                            ))
-                            break
-
-                if len(sync_events) < self.SYNC_MIN_BREAKS:
+                breaks_a = [
+                    (w.window_start_ms, w.window_end_ms, "off")
+                    for w in wins_a if w.gaze_on_screen_pct < self.GAZE_OFF_THRESHOLD
+                ]
+                breaks_b = [
+                    (w.window_start_ms, w.window_end_ms, "off")
+                    for w in wins_b if w.gaze_on_screen_pct < self.GAZE_OFF_THRESHOLD
+                ]
+                matched = self.count_matches(breaks_a, breaks_b, self.SYNC_ALIGN_MS)
+                if matched < self.SYNC_MIN_BREAKS:
                     continue
 
                 all_wins = wins_a + wins_b
                 session_start = min(w.window_start_ms for w in all_wins)
                 session_end   = max(w.window_end_ms   for w in all_wins)
-                sync_rate  = len(sync_events) / max(len(wins_a), 1)
+                chance = self.chance_matches(
+                    breaks_a, breaks_b, self.SYNC_ALIGN_MS, (session_start, session_end),
+                )
+                if chance is None or not self.beats_chance(matched, chance):
+                    continue
+                sync_rate  = matched / max(len(wins_a), 1)
                 confidence = min(sync_rate * 1.5, 0.40)  # hard cap 0.40
 
                 for sp, sp_wins in ((sp_a, wins_a), (sp_b, wins_b)):
@@ -567,7 +563,8 @@ class GazeRuleEngine(BaseVideoRuleEngine):
                         metadata={
                             **self._coords_for(sp_wins),   # each member's own face
                             "pair": f"{sp_a}+{sp_b}",
-                            "sync_break_count": len(sync_events),
+                            "sync_break_count": matched,
+                            "chance_break_count": round(sum(chance) / len(chance), 2),
                             "sync_rate": round(sync_rate, 4),
                             "experimental": True,
                         },

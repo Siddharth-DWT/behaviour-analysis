@@ -14,9 +14,18 @@ Research anchors:
   Mehrabian 1972                — 7% words / 38% voice / 55% body split (motivation for compound approach)
 """
 import logging
+import os
 from typing import Optional
 
+from .confidence import DECEPTION_CAP, bounded
+
 logger = logging.getLogger("nexus.fusion.compound")
+
+# Deception cluster off unless explicitly enabled: accuracy does not rise with
+# the number of cues combined (Hartwig & Bond 2014), and its components —
+# gaze aversion, self-touch, fillers — carry |d| ≤ 0.08 for deception
+# (DePaulo et al. 2003; Luke 2019).
+DECEPTION_CLUSTER_ENABLED: bool = os.getenv("FUSION_DECEPTION_CLUSTER", "0") == "1"
 
 # Max confidence caps per pattern (NEXUS: never exceed 0.85; deception-related ≤ 0.50)
 _CAPS: dict[str, float] = {
@@ -125,6 +134,8 @@ class CompoundPatternEngine:
         for gate_id, fn in patterns:
             if profile is not None and profile.is_gated(gate_id):
                 continue
+            if gate_id == "COMPOUND-12" and not DECEPTION_CLUSTER_ENABLED:
+                continue
             result = fn(speaker_id, all_signals, window_start_ms, window_end_ms)
             if result:
                 results.append(result)
@@ -146,8 +157,14 @@ class CompoundPatternEngine:
         window_start_ms: int,
         window_end_ms: int,
         metadata: Optional[dict] = None,
+        inputs: Optional[dict] = None,
     ) -> dict:
-        cap = _CAPS.get(rule_id, 0.75)
+        """
+        `inputs` are the component signals: a co-occurrence of cues is no surer
+        than its strongest cue plus FUSION_GAIN (D'Mello & Kory 2015).
+        """
+        cap = min(_CAPS.get(rule_id, 0.75), DECEPTION_CAP if rule_id == "C-12" else 1.0)
+        confidence = bounded(confidence, (inputs or {}).values(), cap)
         return {
             "agent": self.AGENT_NAME,
             "rule_id": rule_id,
@@ -155,7 +172,7 @@ class CompoundPatternEngine:
             "signal_type": signal_type,
             "value": round(value, 4),
             "value_text": value_text,
-            "confidence": round(min(confidence, cap, 0.85), 4),
+            "confidence": round(confidence, 4),
             "window_start_ms": window_start_ms,
             "window_end_ms": window_end_ms,
             "metadata": metadata or {},
@@ -189,6 +206,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-01", "genuine_engagement", speaker_id, score, "genuine_engagement",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-02: Active Disengagement ─────────────────────────────────────────────
@@ -219,6 +237,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-02", "active_disengagement", speaker_id, score, "active_disengagement",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-03: Emotional Suppression ────────────────────────────────────────────
@@ -260,6 +279,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-03", "emotional_suppression", speaker_id, score, "emotional_suppression",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-04: Decision Engagement (EXPERIMENTAL) ───────────────────────────────
@@ -292,6 +312,7 @@ class CompoundPatternEngine:
             "C-04", "decision_engagement", speaker_id, score, "decision_ready",
             confidence, ws, we,
             {"components": list(hits.keys()), "hit_count": len(hits), "experimental": True},
+            inputs=hits,
         )
 
     # ── C-05: Cognitive Overload ───────────────────────────────────────────────
@@ -328,6 +349,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-05", "cognitive_overload", speaker_id, score, "cognitive_overload",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-06: Conflict Escalation ──────────────────────────────────────────────
@@ -362,6 +384,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-06", "conflict_escalation", speaker_id, score, "conflict_escalation",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-07: Verbal-Nonverbal Discordance ─────────────────────────────────────
@@ -396,6 +419,7 @@ class CompoundPatternEngine:
             "C-07", "verbal_nonverbal_discordance", speaker_id, score,
             "words_body_mismatch", confidence, ws, we,
             {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-08: Peak Performance ─────────────────────────────────────────────────
@@ -437,6 +461,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-08", "peak_performance", speaker_id, score, "in_the_zone",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-09: Rapport Building ─────────────────────────────────────────────────
@@ -470,6 +495,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-09", "rapport_building", speaker_id, score, "strong_rapport",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-10: Dominance Display ────────────────────────────────────────────────
@@ -503,6 +529,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-10", "dominance_display", speaker_id, score, "dominance_display",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-11: Submission Signal ────────────────────────────────────────────────
@@ -535,6 +562,7 @@ class CompoundPatternEngine:
         return self._make_signal(
             "C-11", "submission_signal", speaker_id, score, "submission_signal",
             confidence, ws, we, {"components": list(hits.keys()), "hit_count": len(hits)},
+            inputs=hits,
         )
 
     # ── C-12: Deception Cluster (EXPERIMENTAL) ─────────────────────────────────
@@ -577,4 +605,5 @@ class CompoundPatternEngine:
                 "experimental": True,
                 "note": "Multiple inconsistency indicators detected — review recommended",
             },
+            inputs=hits,
         )

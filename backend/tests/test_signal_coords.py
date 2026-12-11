@@ -27,6 +27,23 @@ def _windows():
     return {spk: [_win(i, cx) for i in range(12)] for spk, cx in CX.items()}
 
 
+# Both people look away / lean at the same 4 irregular moments (evenly spaced
+# episodes would realign under a circular shift and rightly count as chance).
+SYNC_RUNS = (10, 33, 71, 104)
+
+
+def _sync_win(i, cx):
+    w = _win(i, cx, off_screen=any(r <= i < r + 4 for r in SYNC_RUNS))
+    if not w.gaze_on_screen_pct < 0.3:
+        w.head_shoulder_dist_mean = 0.30      # at baseline — no lean outside the episodes
+    return w
+
+
+def _sync_windows():
+    """4 min where both people share 4 brief episodes — synchrony that beats chance."""
+    return {spk: [_sync_win(i, cx) for i in range(120)] for spk, cx in CX.items()}
+
+
 def _baselines():
     return {
         spk: (FacialBaseline(speaker_id=spk),
@@ -47,15 +64,23 @@ def _assert_own_coords(signals, types):
 
 def test_multi_window_and_cross_speaker_gaze_signals_use_own_face():
     engine = GazeRuleEngine()
-    sigs = engine.evaluate(_windows(), _baselines())
+    sigs = engine.evaluate(_sync_windows(), _baselines())
     _assert_own_coords(sigs, {"screen_contact", "sustained_distraction", "gaze_synchrony"})
     assert engine._current_w is None
 
 
 def test_body_mirroring_uses_each_members_face():
     engine = BodyRuleEngine()
-    sigs = engine.evaluate(_windows(), _baselines())
+    sigs = engine.evaluate(_sync_windows(), _baselines())
     _assert_own_coords(sigs, {"body_mirroring"})
+
+
+def test_constant_behaviour_is_not_synchrony():
+    # Both look away and lean in every window: co-occurrence is guaranteed by
+    # chance, so neither synchrony rule may fire.
+    gaze = GazeRuleEngine().evaluate(_windows(), _baselines())
+    body = BodyRuleEngine().evaluate(_windows(), _baselines())
+    assert not [s for s in gaze + body if s["signal_type"] in ("gaze_synchrony", "body_mirroring")]
 
 
 def test_coords_for_ignores_windows_without_position():

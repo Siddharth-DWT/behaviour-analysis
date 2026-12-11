@@ -9,6 +9,7 @@ CONTENT_TYPE_CONFIG = {
     "sales_call": {
         "label": "Sales Call",
         "roles": ["Seller", "Prospect"],
+        "role_guide": "The seller is offering a product or service; the prospect is deciding whether to buy it.",
         "entity_fields": [
             "objections", "buying_signals", "commitments", "sales_stages",
         ],
@@ -20,6 +21,7 @@ CONTENT_TYPE_CONFIG = {
     "client_meeting": {
         "label": "Client Meeting",
         "roles": ["Account Manager", "Client"],
+        "role_guide": "The account manager works for the company providing the service; the client receives it.",
         "entity_fields": [
             "action_items", "decisions", "satisfaction_indicators", "risk_flags",
         ],
@@ -31,12 +33,15 @@ CONTENT_TYPE_CONFIG = {
     "internal": {
         "label": "Internal Meeting",
         "roles": ["Facilitator", "Participant"],
+        "role_guide": "The facilitator runs the meeting; everyone else is a participant. These are colleagues, "
+                      "so nobody is a seller or a buyer.",
         "entity_fields": ["action_items", "decisions"],
         "speaker_stats": {"all": ["talk_time_pct"]},
     },
     "interview": {
         "label": "Interview",
         "roles": ["Interviewer", "Candidate"],
+        "role_guide": "The interviewer asks the questions; the candidate is being interviewed.",
         "entity_fields": [
             "questions_asked", "candidate_strengths", "candidate_concerns",
         ],
@@ -48,18 +53,21 @@ CONTENT_TYPE_CONFIG = {
     "podcast": {
         "label": "Podcast",
         "roles": ["Host", "Guest"],
+        "role_guide": "The host introduces the show and leads the conversation; guests are invited onto it.",
         "entity_fields": ["topics", "key_terms"],
         "speaker_stats": {"all": ["talk_time_pct"]},
     },
     "debate": {
         "label": "Debate",
-        "roles": ["Speaker A", "Speaker B"],
+        "roles": ["Debater", "Moderator"],
+        "role_guide": "Debaters argue a position; the moderator, if there is one, keeps order.",
         "entity_fields": ["topics", "key_terms"],
         "speaker_stats": {"all": ["talk_time_pct", "stress_avg"]},
     },
     "interrogation_video": {
         "label": "Interrogation Video",
         "roles": ["Interrogator", "Suspect"],
+        "role_guide": "The interrogator asks the questions; the suspect is being questioned.",
         "entity_fields": [
             "denial_statements", "contradiction_markers",
             "case_facts_introduced", "false_confession_indicators",
@@ -97,9 +105,20 @@ def get_speaker_defaults(meeting_type: str) -> dict:
     return SPEAKER_DEFAULTS.get(meeting_type, _SPEAKER_DEFAULTS_FALLBACK)
 
 
+# For types without their own entry (meeting, lecture, presentation, …). Not
+# sales_call: that labelled people in any other recording seller and prospect.
+_NEUTRAL_CONFIG: dict = {
+    "label": "Conversation",
+    "roles": ["Participant"],
+    "role_guide": "Everyone is a participant.",
+    "entity_fields": ["topics", "key_terms"],
+    "speaker_stats": {"all": ["talk_time_pct"]},
+}
+
+
 def get_config(content_type: str) -> dict:
-    """Return config for a content type, falling back to sales_call."""
-    return CONTENT_TYPE_CONFIG.get(content_type, CONTENT_TYPE_CONFIG["sales_call"])
+    """Return config for a content type; a neutral one for types not listed."""
+    return CONTENT_TYPE_CONFIG.get(content_type, _NEUTRAL_CONFIG)
 
 
 def get_roles(content_type: str) -> list[str]:

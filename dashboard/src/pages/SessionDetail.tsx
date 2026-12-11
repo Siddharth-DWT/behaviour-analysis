@@ -1008,7 +1008,7 @@ export default function SessionDetail() {
                               )}
                               {/* Duchenne smiles */}
                               {vs.duchenneSmilesCount > 0 && (
-                                <StatChip label="Genuine smiles" value={vs.duchenneSmilesCount} color="#22C55E" />
+                                <StatChip label="Eye-crinkle smiles" value={vs.duchenneSmilesCount} color="#22C55E" />
                               )}
                               {/* Body lean */}
                               {vs.lean && (

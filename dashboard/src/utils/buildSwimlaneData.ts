@@ -3,6 +3,7 @@
  * conversation timeline visualisation.
  */
 import type { Signal, TranscriptSegment } from "../api/client";
+import { getSignalDisplay } from "../config/signalDisplayConfig";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                               */
@@ -84,9 +85,9 @@ const TOPIC_COLORS = [
 
 const FACE_SIGNAL_LABELS: Record<string, (sig: Signal) => string> = {
   facial_stress:     (s) => `Face stress: ${s.value_text === "high_facial_stress" ? "High" : "Moderate"}`,
-  facial_emotion:    (s) => `Emotion: ${s.value_text || ""}`,
+  facial_emotion:    (s) => getSignalDisplay("facial_emotion", s.value_text || "").label,
   facial_engagement: (s) => s.value_text === "high_engagement" ? "Engaged" : "Disengaged",
-  smile_type:        (s) => s.value_text === "duchenne" ? "Genuine smile" : "Social smile",
+  smile_type:        (s) => getSignalDisplay("smile_type", s.value_text || "").label,
   valence_arousal:   (s) => (s.value_text || "").replace(/_/g, " "),
 };
 

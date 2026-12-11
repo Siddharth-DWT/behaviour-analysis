@@ -358,13 +358,14 @@ const SIGNAL_TYPE_META: Record<string, SignalTypeMeta> = {
   },
   smile_type: {
     label: "Smile Type",
-    description: "Duchenne (genuine) vs. social vs. forced smile classification",
+    description: "Smile with or without eye constriction (a stronger smile, not a more genuine one)",
     category: "video",
     interpret: (s) => {
       const txt = (s.value_text || "").toLowerCase();
-      if (txt === "duchenne") return { label: "Genuine (Duchenne) smile", severity: "low" };
+      if (txt === "duchenne") return { label: "Eye-crinkle smile", severity: "low" };
       if (txt === "forced") return { label: "Forced smile", severity: "med" };
-      if (txt === "social") return { label: "Social smile", severity: "neutral" };
+      if (txt === "social") return { label: "Mouth smile", severity: "neutral" };
+      if (txt === "smile") return { label: "Smile (eye constriction not measured)", severity: "low" };
       return null;
     },
   },
