@@ -49,6 +49,11 @@ def _is_public(ip: "ipaddress.IPv4Address | ipaddress.IPv6Address") -> bool:
 
 
 async def validate_callback_url(url: str) -> list[str]:
+    """validate_public_url for a webhook target."""
+    return await validate_public_url(url, "callback_url")
+
+
+async def validate_public_url(url: str, label: str) -> list[str]:
     """
     Raise HTTPException(422) unless the URL is http(s) and EVERY A/AAAA record
     of its host is a public address. Returns the validated IPs (resolution runs
@@ -56,23 +61,23 @@ async def validate_callback_url(url: str) -> list[str]:
     """
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):
-        raise HTTPException(422, "callback_url must be http(s)")
+        raise HTTPException(422, f"{label} must be http(s)")
     host = parsed.hostname
     if not host:
-        raise HTTPException(422, "callback_url has no host")
+        raise HTTPException(422, f"{label} has no host")
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        raise HTTPException(422, "callback_url host does not resolve")
+        raise HTTPException(422, f"{label} host does not resolve")
     ips: list[str] = []
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
         if not _is_public(ip):
-            raise HTTPException(422, "callback_url resolves to a disallowed (non-public) address")
+            raise HTTPException(422, f"{label} resolves to a disallowed (non-public) address")
         if str(ip) not in ips:
             ips.append(str(ip))
     if not ips:
-        raise HTTPException(422, "callback_url host does not resolve")
+        raise HTTPException(422, f"{label} host does not resolve")
     return ips
 
 

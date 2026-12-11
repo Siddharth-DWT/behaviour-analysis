@@ -4,15 +4,19 @@ Shared media-submission logic for POST /sessions (dashboard) and POST /v1/analyz
 (programmatic API). Keeping this in one place guarantees both paths never diverge
 on allowed suffixes, size cap, audio/video detection, or pipeline arguments.
 """
+import functools
 import json
 import logging
 import os
 import uuid as _uuid_module
 from pathlib import Path
+from typing import Awaitable, Callable
 
 from fastapi import HTTPException, UploadFile
 
 from core.database import DEV_ORG_ID, create_session, update_session_status
+from services import media_fetch
+from shared.models.analysis_scope import AnalysisScope
 
 logger = logging.getLogger("nexus.backend.session_launch")
 
@@ -24,6 +28,17 @@ PERMANENT_AUDIO_DIR = UPLOAD_DIR / "permanent"
 ALLOWED_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".mp4"}
 VIDEO_SUFFIXES = {".mp4", ".webm"}
 MAX_FILE_SIZE = 300 * 1024 * 1024
+
+
+def resolve_scope(analysis_config: dict, suffix: str) -> AnalysisScope:
+    """The channels this upload will have analysed; 400 for video-only on an audio file."""
+    has_video = suffix in VIDEO_SUFFIXES
+    if not has_video and AnalysisScope.wants_only_video(analysis_config):
+        raise HTTPException(
+            400,
+            f"Video analysis needs a video file ({', '.join(sorted(VIDEO_SUFFIXES))}); got {suffix}",
+        )
+    return AnalysisScope.from_config(analysis_config, has_video=has_video)
 
 
 async def create_session_and_dispatch(
@@ -69,6 +84,9 @@ async def create_session_and_dispatch(
             f"Unsupported file type: {suffix}. Allowed: {', '.join(sorted(ALLOWED_SUFFIXES))}",
         )
 
+    # Before the upload is written, so a request that can't be served leaves no file.
+    scope = resolve_scope(config_dict.get("analysis") or {}, suffix)
+
     is_permanent_audio = from_api and retain_media and suffix not in VIDEO_SUFFIXES
     target_dir = PERMANENT_AUDIO_DIR if is_permanent_audio else UPLOAD_DIR
 
@@ -88,9 +106,44 @@ async def create_session_and_dispatch(
                 raise HTTPException(413, "File too large. Maximum size is 300 MB.")
             f.write(chunk)
 
-    if not title:
-        title = Path(filename).stem
+    return await _launch(
+        file_path=file_path, suffix=suffix, scope=scope, title=title or Path(filename).stem,
+        meeting_type=meeting_type, config_dict=config_dict, current_user=current_user, pipeline=pipeline,
+        pool=pool, background_tasks=background_tasks, callback_url=callback_url, retain_media=retain_media,
+        include_media_in_webhook=include_media_in_webhook, from_api=from_api,
+    )
 
+
+async def create_session_from_url(
+    *, url: str, title: str, meeting_type: str, config_dict: dict, current_user: dict,
+    pipeline, pool, background_tasks, retain_media: bool = False,
+) -> dict:
+    """
+    Like create_session_and_dispatch for a recording behind a link. The link is
+    checked here, so a bad one is refused at once; the download itself runs as
+    the first step of the background job.
+    """
+    try:
+        media = await media_fetch.probe(url, ALLOWED_SUFFIXES)
+    except media_fetch.MediaFetchError as exc:
+        raise HTTPException(400, str(exc))
+    scope = resolve_scope(config_dict.get("analysis") or {}, media.suffix)
+    file_path = UPLOAD_DIR / f"{_uuid_module.uuid4()}{media.suffix}"
+    return await _launch(
+        file_path=file_path, suffix=media.suffix, scope=scope, title=title or Path(media.filename).stem,
+        meeting_type=meeting_type, config_dict=config_dict, current_user=current_user, pipeline=pipeline,
+        pool=pool, background_tasks=background_tasks, retain_media=retain_media,
+        fetch=functools.partial(media_fetch.download, media.url, file_path),
+    )
+
+
+async def _launch(
+    *, file_path: Path, suffix: str, scope: AnalysisScope, title: str, meeting_type: str, config_dict: dict,
+    current_user: dict, pipeline, pool, background_tasks, callback_url: str | None = None,
+    retain_media: bool = False, include_media_in_webhook: bool = False, from_api: bool = False,
+    fetch: Callable[[], Awaitable[None]] | None = None,
+) -> dict:
+    """Create the session row and start the pipeline on file_path (filled by `fetch` first, if given)."""
     # Thread webhook + retention through upload_config so the pipeline can read
     # them at fire time. api_key_id lets webhook_deliveries link back to the key.
     if callback_url:
@@ -103,7 +156,7 @@ async def create_session_and_dispatch(
     transcription_config = config_dict.get("transcription", {})
     analysis_config = config_dict.get("analysis", {})
 
-    # API-only: a transcript-only request (run_behavioural=false) defaults to
+    # API-only: a transcript-only request defaults to
     # the Parakeet backend instead of the normal AssemblyAI-first auto cascade
     # (see services/voiceAgent/transcriber.py) — faster/cheaper when full
     # behavioural analysis isn't needed. Never applied from the dashboard, and
@@ -112,7 +165,7 @@ async def create_session_and_dispatch(
     # fallback logs a warning and uses the normal auto cascade instead.
     if (
         from_api
-        and not analysis_config.get("run_behavioural", True)
+        and scope.transcript_only
         and not transcription_config.get("model_preference")
     ):
         transcription_config = {**transcription_config, "model_preference": "parakeet"}
@@ -122,12 +175,13 @@ async def create_session_and_dispatch(
         meeting_type = config_dict.get("meeting_type", meeting_type)
     num_speakers = config_dict.get("num_speakers") or None
 
+    config_dict["analysis_scope"] = scope.to_dict()
+
     resolved_path = str(file_path.resolve())
     try:
-        _is_lightweight = not analysis_config.get("run_behavioural", True)
         session = await create_session(
             title=title,
-            session_type="lightweight" if _is_lightweight else "recording",
+            session_type="lightweight" if scope.transcript_only else "recording",
             meeting_type=meeting_type,
             # Ephemeral requests store no media_url so GET /video degrades to 404.
             media_url=resolved_path if retain_media else None,
@@ -139,7 +193,7 @@ async def create_session_and_dispatch(
     except Exception as exc:
         # Without a session row the pipeline's writes all fail (FK) and the
         # caller would poll a session id that doesn't exist — fail the request.
-        logger.error("[%s] DB create failed: %s", session_id, exc)
+        logger.error("DB create failed: %s", exc)
         file_path.unlink(missing_ok=True)
         raise HTTPException(500, "Could not create the analysis session")
 
@@ -162,6 +216,7 @@ async def create_session_and_dispatch(
         retain_media=retain_media,
         callback_url=callback_url,
         include_media_in_webhook=include_media_in_webhook,
+        **({"fetch": fetch} if fetch else {}),
     )
 
     return {
@@ -170,4 +225,5 @@ async def create_session_and_dispatch(
         "title": title,
         "meeting_type": meeting_type,
         "retain_media": retain_media,
+        "analysis": scope.to_dict(),
     }

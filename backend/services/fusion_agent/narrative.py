@@ -154,6 +154,7 @@ async def generate_session_narrative(
                 analyses[spk] = {**fill[spk], "source": "rule_based"}
             report["speaker_analyses"] = analyses
             logger.info("Narrative: filled speaker_analyses for %s from rule-based profiles", missing)
+        _blank_unanalysed_fields(report, voice_summary, video_summary, speaker_names)
 
         # The model still breaks the evidence rules; enforce them in code.
         guard = build_report_guard(
@@ -309,7 +310,8 @@ def _rule_based_speaker_analyses(
         analyses[speaker_id] = {
             "role": "",
             "behavioral_profile": ". ".join(profile_parts) if profile_parts
-                else "No notable behavioral patterns detected.",
+                else "No notable behavioral patterns detected." if vs or ls
+                else "Voice and language were not analysed for this speaker.",
             "voice_patterns": (
                 f"Avg vocal arousal {vs.get('avg_stress', 0):.2f} "
                 f"({_relative_arousal(speaker_id, voice_summary)}), "
@@ -335,6 +337,57 @@ def _on_camera_text(vid: dict) -> str:
     spans = ", ".join(f"{_mmss(a)}–{_mmss(b)}" for a, b in ranges[:8])
     more = f" (+{len(ranges) - 8} more)" if len(ranges) > 8 else ""
     return f"{spans}{more} ({vid.get('on_camera_seconds', 0) / 60:.1f} min)"
+
+
+def _unanalysed_channels(voice_summary: dict, video_summary: Optional[dict]) -> list[str]:
+    """
+    Prompt lines for channels with no data — switched off for this session, or
+    absent from the recording. Left unsaid, the model fills the gap (a report
+    field asks for "vocal arousal, pace, fillers" whether or not voice ran).
+    """
+    has_voice = bool((voice_summary or {}).get("per_speaker"))
+    has_video = bool((video_summary or {}).get("per_speaker"))
+    notes = []
+    if not has_voice:
+        notes.append(
+            "VOICE, TONE AND KEYWORD ANALYSIS: NOT AVAILABLE. Say nothing about how anyone sounded, their "
+            "arousal, stress, tone, pace, fillers or sentiment scores. Set voice_patterns to \"\". "
+            "The transcript may still be used for what was said."
+        )
+    if not has_video:
+        notes.append(
+            "VIDEO ANALYSIS: NOT AVAILABLE. Say nothing about faces, gaze, posture or gestures. "
+            "Set body_language to \"\"."
+        )
+    if not (has_voice and has_video):
+        notes.append("Do not report any agreement or mismatch that involves an unavailable channel.")
+    return notes
+
+
+def _blank_unanalysed_fields(
+    report: dict, voice_summary: dict, video_summary: Optional[dict], speaker_names: Optional[dict] = None,
+) -> None:
+    """
+    Clear a speaker's voice_patterns / body_language when that person has no
+    voice / video data, whatever the model wrote: with one face on camera it
+    still described the other speaker's gaze. Reports may be keyed by name, so
+    names are mapped back to labels; someone unknown counts as having no data
+    only when the whole channel is empty.
+    """
+    labels = {name: label for label, name in (speaker_names or {}).items() if name}
+    with_data = {
+        "voice_patterns": set((voice_summary or {}).get("per_speaker") or {}),
+        "body_language": set((video_summary or {}).get("per_speaker") or {}),
+    }
+    known = set().union(*with_data.values()) | set(labels.values())
+    for key, analysis in (report.get("speaker_analyses") or {}).items():
+        if not isinstance(analysis, dict):
+            continue
+        label = labels.get(key, key)
+        recognised = label in known or re.fullmatch(r"(?:Speaker|Face)_\d+", label)
+        for field, speakers in with_data.items():
+            if field in analysis and label not in speakers and (recognised or not speakers):
+                analysis[field] = ""
 
 
 def _build_context(
@@ -383,8 +436,15 @@ def _build_context(
         lines.append("NOTE: No confirmed names from registry. Infer real names from the transcript where speakers address each other by name.")
     lines.append("")
 
+    unavailable = _unanalysed_channels(voice_summary, video_summary)
+    if unavailable:
+        lines.append("=== CHANNELS NOT ANALYSED ===")
+        lines.extend(unavailable)
+        lines.append("")
+
     # Voice summary per speaker
-    lines.append("\n=== VOICE ANALYSIS ===")
+    if voice_summary.get("per_speaker"):
+        lines.append("\n=== VOICE ANALYSIS ===")
     for speaker_id, data in voice_summary.get("per_speaker", {}).items():
         lines.append(f"\n[{_display(speaker_id, name_map)}]")
         lines.append(f"  Baseline pitch: {data.get('baseline_f0_hz', 0)} Hz")
@@ -485,7 +545,8 @@ def _build_context(
                 lines.append(f"  Hand-near-face events (self-soothing): {hnf}")
 
     # Language summary per speaker
-    lines.append("\n=== LANGUAGE ANALYSIS ===")
+    if language_summary.get("per_speaker"):
+        lines.append("\n=== LANGUAGE ANALYSIS ===")
     for speaker_id, data in language_summary.get("per_speaker", {}).items():
         lines.append(f"\n[{_display(speaker_id, name_map)}]")
         lines.append(f"  Segments analysed: {data.get('total_segments', 0)}")

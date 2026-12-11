@@ -30,7 +30,9 @@ class TranscriptionConfig(BaseModel):
 
 class AnalysisConfig(BaseModel):
     """User-configurable analysis settings (from upload settings panel)."""
-    run_behavioural: bool = True              # Voice + Language + Conversation + Fusion
+    run_behavioural: bool = True              # Master switch: false = transcript only
+    run_audio: bool = True                    # Voice + Language + Conversation (see analysis_scope.py)
+    run_video: bool = True                    # Face + body + gaze; ignored for audio-only files
     run_sentiment: bool = False               # Sentiment-only pass (Language Agent without full behavioural)
     run_diarization: bool = True             # Speaker separation (if false, all speech = Speaker_0)
     run_entity_extraction: bool = True        # Entity extractor

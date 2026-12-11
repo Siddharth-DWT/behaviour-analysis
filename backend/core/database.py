@@ -233,6 +233,15 @@ async def get_session(session_id: str, org_id: str = DEV_ORG_ID) -> Optional[dic
     return _row_to_dict(row)
 
 
+async def get_session_scope(session_id: str) -> Optional[dict]:
+    """Channels analysed for a session (AnalysisScope.to_dict()); None for sessions before it was recorded."""
+    pool = await get_pool()
+    raw = await pool.fetchval(
+        "SELECT upload_config->'analysis_scope' FROM sessions WHERE id = $1", _uuid.UUID(session_id),
+    )
+    return json.loads(raw) if isinstance(raw, str) else raw
+
+
 async def list_sessions(
     org_id: str = DEV_ORG_ID,
     limit: int = 25,

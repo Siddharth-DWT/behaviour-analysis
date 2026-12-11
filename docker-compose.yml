@@ -162,6 +162,9 @@ services:
       - WEBHOOK_SIGNING_SECRET=${WEBHOOK_SIGNING_SECRET:-}
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-}
       - WEBHOOK_MEDIA_BUFFER_HOURS=${WEBHOOK_MEDIA_BUFFER_HOURS:-24}
+      # ── Hosted MCP server (mcp_server/) — shared secret, see mcp_server/HOSTING.md
+      - MCP_SERVICE_TOKEN=${MCP_SERVICE_TOKEN:-}
+      - MCP_AUTO_CREATE_ACCOUNTS=${MCP_AUTO_CREATE_ACCOUNTS:-}
       # ── CORS ─────────────────────────────────────────────────────────────────
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://localhost:3006,http://localhost:5173}
     volumes:
@@ -189,6 +192,37 @@ services:
       - "3006:3000"
     environment:
       - API_GATEWAY_URL=http://backend:8000
+    depends_on:
+      - backend
+    networks:
+      - nexus-network
+
+  # Lets people use NEXUS from Claude (see mcp_server/HOSTING.md). Off unless .env
+  # has COMPOSE_PROFILES=mcp, because it refuses to start until Auth0 is set up.
+  mcp:
+    profiles: ["mcp"]
+    build:
+      context: ./mcp_server
+      dockerfile: Dockerfile
+    container_name: behaviour-analysis-mcp
+    restart: unless-stopped
+    ports:
+      # Loopback only: the web server in front adds HTTPS.
+      - "127.0.0.1:${MCP_PORT:-8082}:8082"
+    environment:
+      # Private Docker network, so MCP_SERVICE_TOKEN never leaves this machine.
+      - NEXUS_API_URL=http://backend:8000
+      - MCP_SERVICE_TOKEN=${MCP_SERVICE_TOKEN:-}
+      - MCP_OAUTH_ISSUER=${MCP_OAUTH_ISSUER:-}
+      - MCP_OAUTH_AUDIENCE=${MCP_OAUTH_AUDIENCE:-}
+      - MCP_OAUTH_JWKS_URI=${MCP_OAUTH_JWKS_URI:-}
+      - MCP_EMAIL_CLAIM=${MCP_EMAIL_CLAIM:-}
+      - MCP_ALLOWED_DOMAINS=${MCP_ALLOWED_DOMAINS:-}
+      - MCP_REQUIRED_SCOPES=${MCP_REQUIRED_SCOPES:-}
+      - LOG_LEVEL=${MCP_LOG_LEVEL:-INFO}
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
     depends_on:
       - backend
     networks:

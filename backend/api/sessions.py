@@ -391,7 +391,11 @@ async def get_session_progress(
     await get_accessible_session(session_id, current_user)
     state = await redis_repo.get_session_state(session_id)
     if state:
-        return {"pipeline_step": state.get("current_step"), "status": state.get("status")}
+        return {
+            "pipeline_step": state.get("current_step"),
+            "status": state.get("status"),
+            "error": state.get("error") or None,
+        }
     return {"pipeline_step": None}
 
 

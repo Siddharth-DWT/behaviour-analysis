@@ -27,7 +27,7 @@ import uuid as _uuid_module
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 from core.database import (
     clear_media_buffers,
@@ -35,6 +35,7 @@ from core.database import (
     set_session_media_buffer,
 )
 from services.fusion_agent.confidence import EMOTION_MIN_CONFIDENCE
+from shared.models.analysis_scope import AnalysisScope
 from shared.models.requests import (
     ConversationAnalysisRequest,
     FusionAnalyseRequest,
@@ -108,9 +109,11 @@ class AnalysisPipeline:
         retain_media: bool = False,
         callback_url: Optional[str] = None,
         include_media_in_webhook: bool = False,
+        fetch: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         """
-        Background task: full analysis pipeline.
+        Background task: full analysis pipeline. `fetch`, when given, first puts
+        the recording at file_path (submissions by link).
 
         All exceptions are caught here — never propagated to the caller. An
         unexpected failure anywhere in the stages marks the session failed
@@ -118,6 +121,9 @@ class AnalysisPipeline:
         media, so no session is left stuck in "processing".
         """
         try:
+            if fetch is not None:
+                await self._set_step(session_id, "downloading")
+                await fetch()
             await self._run_inner(
                 session_id=session_id, file_path=file_path, video_path=video_path,
                 meeting_type=meeting_type, num_speakers=num_speakers, pool=pool,
@@ -194,9 +200,13 @@ class AnalysisPipeline:
         """The pipeline stages. Unexpected exceptions propagate to run()."""
         transcription_config = transcription_config or {}
         analysis_config = analysis_config or {}
+        scope = AnalysisScope.from_config(
+            {**analysis_config, "run_behavioural": run_behavioural}, has_video=video_path is not None,
+        )
         logger.info(
-            "[%s] Pipeline starting meeting_type=%s sensitivity=%s",
+            "[%s] Pipeline starting meeting_type=%s sensitivity=%s audio=%s video=%s",
             session_id, meeting_type, analysis_config.get("sensitivity", 0.5),
+            scope.audio, scope.video,
         )
 
         t_pipeline = time.monotonic()
@@ -217,7 +227,14 @@ class AnalysisPipeline:
                     meeting_type=meeting_type,
                     num_speakers=num_speakers,
                     transcription_config=transcription_config or None,
-                    analysis_config=analysis_config or None,
+                    # For the Voice Agent run_behavioural = acoustic features + voice
+                    # rules; without audio analysis it only transcribes + diarises.
+                    # Null switches mean "default", so they are dropped rather than
+                    # failing validation.
+                    analysis_config={
+                        **{k: v for k, v in analysis_config.items() if v is not None},
+                        "run_behavioural": scope.audio,
+                    },
                 )
             )
             voice_result = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
@@ -274,7 +291,7 @@ class AnalysisPipeline:
             "fusion": "skipped",
         }
 
-        run_video = video_path is not None and run_behavioural
+        run_video = scope.video
         diar_segments_for_video: list[dict] = []
         if run_video:
             diar_segments_for_video = [
@@ -288,7 +305,7 @@ class AnalysisPipeline:
             ]
 
         run_conversation = (
-            run_behavioural
+            scope.audio
             and bool(transcript_segments)
             and len({seg.get("speaker") for seg in transcript_segments}) >= 2
         )
@@ -296,7 +313,7 @@ class AnalysisPipeline:
         async def _run_language() -> dict:
             try:
                 result: dict = {}
-                if run_behavioural or run_sentiment:
+                if scope.audio or run_sentiment:
                     if not transcript_segments:
                         logger.warning("[%s] No segments — skipping Language", session_id)
                     else:
@@ -412,8 +429,8 @@ class AnalysisPipeline:
                 agent_status["conversation"] = "failed"
                 logger.warning("[%s] Conversation Agent failed (continuing): %s", session_id, exc)
             await self._persist_signals(session_id, conversation_signals, speaker_map, "conversation", pool, content_type=meeting_type)
-        elif not run_behavioural:
-            logger.info("[%s] Behavioural off — skipping Conversation", session_id)
+        elif not scope.audio:
+            logger.info("[%s] Audio analysis off — skipping Conversation", session_id)
         else:
             logger.info("[%s] < 2 speakers — skipping Conversation", session_id)
         _t_conv = time.monotonic() - _t0
@@ -653,7 +670,7 @@ class AnalysisPipeline:
         report: Optional[dict] = None
         fusion_result: Optional[dict] = None
 
-        if run_behavioural:
+        if not scope.transcript_only:
             enriched_voice_summary = dict(voice_summary)
             if conversation_summary:
                 enriched_voice_summary["conversation"] = conversation_summary
@@ -727,7 +744,7 @@ class AnalysisPipeline:
                 agent_status["fusion"] = "failed"
                 logger.warning("[%s] Fusion Agent failed (continuing): %s", session_id, exc)
         else:
-            logger.info("[%s] Behavioural off — skipping Fusion", session_id)
+            logger.info("[%s] Transcript only — skipping Fusion", session_id)
         _t_fusion = time.monotonic() - _t0
 
         await self._persist_signals(session_id, fusion_signals, video_speaker_map, "fusion", pool, content_type=meeting_type)
@@ -801,7 +818,7 @@ class AnalysisPipeline:
         try:
             await asyncio.shield(self._post_process(
                 session_id=session_id,
-                run_behavioural=run_behavioural,
+                run_behavioural=not scope.transcript_only,
                 run_knowledge_graph=analysis_config.get("run_knowledge_graph", True),
                 transcript_segments=transcript_segments,
                 # Same display names as the persisted rows (knowledge chunks / graph).
@@ -819,8 +836,8 @@ class AnalysisPipeline:
         except BaseException as exc:
             logger.warning("[%s] Post-process interrupted (%s) — embeddings may be incomplete", session_id, type(exc).__name__)
 
-        # Completion email — only for full behavioural runs (takes 5-30+ min)
-        if run_behavioural and user_email:
+        # Completion email — not for transcript-only runs (analysis takes 5-30+ min)
+        if not scope.transcript_only and user_email:
             try:
                 from core.email_service import is_email_configured, send_processing_complete_email
                 if is_email_configured():

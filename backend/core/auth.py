@@ -146,7 +146,69 @@ async def get_current_user(request: Request) -> dict:
         )
         return api_user
 
+    # ── The NEXUS MCP server, acting for someone who signed in through Auth0 ──
+    if token.startswith(MCP_SERVICE_PREFIX):
+        return await _user_for_mcp_server(request, token)
+
     return await user_from_access_token(token)
+
+
+# Shared secret between this backend and the hosted MCP server (mcp_server/).
+# Unset = the MCP server can't sign in. It vouches for an email address, so treat
+# it like a master key: long, random, and only in the two servers' environments.
+MCP_SERVICE_PREFIX = "nxm_"
+MCP_SERVICE_TOKEN = os.getenv("MCP_SERVICE_TOKEN", "").strip()
+MCP_USER_HEADER = "X-Nexus-User-Email"
+_MCP_MIN_LENGTH = 40
+_MCP_RATE_LIMIT_PER_MIN = 120
+
+
+async def _user_for_mcp_server(request: Request, token: str) -> dict:
+    """
+    The NEXUS account of the person the MCP server vouches for, created on their
+    first sign-in when MCP_AUTO_CREATE_ACCOUNTS allows it. Never more than
+    the member role: an admin sees only their own recordings through Claude, so
+    this token can't be used to read the whole organisation at once.
+    """
+    if (
+        len(MCP_SERVICE_TOKEN) < _MCP_MIN_LENGTH
+        or not MCP_SERVICE_TOKEN.startswith(MCP_SERVICE_PREFIX)
+        or not secrets.compare_digest(token.encode(), MCP_SERVICE_TOKEN.encode())
+    ):
+        raise HTTPException(401, "Invalid MCP service token")
+
+    email = request.headers.get(MCP_USER_HEADER, "").strip().lower()
+    if not email:
+        raise HTTPException(401, "No user given")
+    if not EMAIL_RE.match(email):
+        raise HTTPException(401, "Invalid email address")
+
+    from core.account_provisioning import create_account
+    from core.database import get_pool
+    from core.rate_limit import enforce_rate_limit
+
+    pool = await get_pool()
+    find = """
+        SELECT id, email, full_name, role, org_id
+        FROM users WHERE lower(email) = $1 AND is_active AND is_verified
+    """
+    row = await pool.fetchrow(find, email)
+    if not row:
+        # Claude makes several requests at once, so another one may be creating
+        # the same account: look again whoever won.
+        await create_account(pool, email)
+        row = await pool.fetchrow(find, email)
+    if not row:
+        raise HTTPException(403, f"No active NEXUS account for {email}. Sign up in the NEXUS dashboard first.")
+    await enforce_rate_limit(request, f"mcp:{row['id']}", _MCP_RATE_LIMIT_PER_MIN)
+    return {
+        "id": str(row["id"]),
+        "email": row["email"],
+        "full_name": row["full_name"],
+        "role": "viewer" if row["role"] == "viewer" else "member",
+        "org_id": str(row["org_id"]) if row["org_id"] else None,
+        "_via_mcp": True,
+    }
 
 
 async def user_from_access_token(token: str) -> dict:
@@ -215,7 +277,7 @@ def require_interactive_user(required_role: str = "member"):
 
     async def _dependency(request: Request) -> dict:
         user = await role_check(request)
-        if user.get("_api_key_id"):
+        if user.get("_api_key_id") or user.get("_via_mcp"):
             raise HTTPException(403, "This endpoint requires an interactive login, not an API key")
         return user
 

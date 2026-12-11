@@ -128,7 +128,21 @@ Pass as a JSON **string** in the `config` form field:
 }
 ```
 
-- `analysis.run_behavioural` — `false` returns transcript-only (skips language/conversation/fusion).
+- `analysis.run_audio` / `analysis.run_video` — choose what is analysed on top of the transcript (both default `true`):
+
+  | `run_audio` | `run_video` | Result |
+  |---|---|---|
+  | `true` | `true` | Everything, including voice-versus-face comparison |
+  | `true` | `false` | Voice, language and conversation, even for a video file |
+  | `false` | `true` | Face, body and gaze. Needs a video file; an audio file returns `400` |
+  | `false` | `false` | Transcript only |
+
+  The submit response and `GET /v1/sessions/{id}` include an `analysis` object saying which channels run.
+- `analysis.run_behavioural` — older master switch; `false` means transcript only whatever the two above say.
+
+**Recordings behind a link:** `POST /v1/analyze-url` takes JSON `{url, title, meeting_type, config, retain_media}` with the
+same `config` object. The link must be https and open to anyone who has it: a direct download, Google Drive or Dropbox,
+up to 2 GB. A bad link returns `400` with the reason.
   When `false` **and** you haven't set `transcription.model_preference` yourself, the transcription
   backend defaults to **Parakeet** instead of the normal AssemblyAI-first cascade — faster/cheaper
   for pure transcription. Set `transcription.model_preference` explicitly to override this.

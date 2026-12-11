@@ -1,0 +1,4 @@
+*
+!pyproject.toml
+!nexus_mcp
+**/__pycache__

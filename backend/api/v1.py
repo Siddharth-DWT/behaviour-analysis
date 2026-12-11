@@ -31,8 +31,8 @@ from core.webhook_endpoints import (
     create_webhook_endpoint, list_webhook_endpoints, update_webhook_endpoint,
     delete_webhook_endpoint, rotate_secret,
 )
-from core.database import get_report, get_signals
-from api._session_launch import create_session_and_dispatch
+from core.database import get_report, get_session_scope, get_signals
+from api._session_launch import create_session_and_dispatch, create_session_from_url
 from api.sessions import _VIDEO_MIME_TYPES
 from services.webhook_service import callback_secret_for_user, validate_callback_url
 from dependencies import get_db_pool, get_pipeline
@@ -119,6 +119,13 @@ async def analyze(
     Submit an audio/video file for analysis. Returns immediately with a session_id;
     poll GET /v1/sessions/{id} or register a callback_url for a signed webhook.
 
+    config.analysis chooses what is analysed on top of the transcript:
+      {"run_audio": true,  "run_video": true}    everything (default)
+      {"run_audio": true,  "run_video": false}   voice, language, conversation
+      {"run_audio": false, "run_video": true}    face, body, gaze (video files only)
+      {"run_audio": false, "run_video": false}   transcript only
+    The response's "analysis" object says which channels will run.
+
     include_media_in_webhook: buffer the raw file on disk past pipeline completion
     (even when retain_media=false) and include a media_url in the completion
     webhook payload, fetchable via GET /v1/sessions/{id}/media. See
@@ -158,6 +165,37 @@ async def analyze(
     return result
 
 
+class AnalyzeUrlIn(BaseModel):
+    url: str = Field(..., min_length=1, max_length=4000)
+    title: str = Field(default="", max_length=300)
+    meeting_type: str = "internal"
+    config: dict = Field(default_factory=dict)
+    retain_media: bool = False
+
+
+@router.post("/analyze-url")
+async def analyze_url(
+    body: AnalyzeUrlIn,
+    background_tasks: BackgroundTasks,
+    current_user: dict = Depends(require_role("member")),
+    pipeline=Depends(get_pipeline),
+    pool=Depends(get_db_pool),
+):
+    """
+    Like POST /v1/analyze, for a recording behind a public https link (direct
+    download, Google Drive or Dropbox), up to 2 GB. `config` is the same object.
+    """
+    result = await create_session_from_url(
+        url=body.url, title=body.title, meeting_type=body.meeting_type, config_dict=body.config,
+        current_user=current_user, pipeline=pipeline, pool=pool, background_tasks=background_tasks,
+        retain_media=body.retain_media,
+    )
+    await record_usage(
+        current_user.get("_api_key_id"), result.get("session_id"), "/v1/analyze-url", 202,
+    )
+    return result
+
+
 # ── Ownership-checked reads ─────────────────────────────────────────────────
 
 async def _owned_session(session_id: str, current_user: dict) -> dict:
@@ -174,6 +212,7 @@ async def v1_get_session(
     session = await _owned_session(session_id, current_user)
     signals = await get_signals(session_id, limit=50000)
     report = await get_report(session_id)
+    scope = await get_session_scope(session_id)
 
     signals_by_agent: dict[str, int] = {}
     for s in signals:
@@ -190,6 +229,7 @@ async def v1_get_session(
         "signal_count": len(signals),
         "signals_by_agent": signals_by_agent,
         "has_report": report is not None,
+        "analysis": scope,   # which channels were analysed; null for older sessions
         "created_at": session.get("created_at"),
         "completed_at": session.get("completed_at"),
     }

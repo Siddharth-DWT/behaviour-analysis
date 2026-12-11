@@ -25,6 +25,7 @@ from core.database import (
     create_session,
     update_session_status,
 )
+from api._session_launch import resolve_scope
 from dependencies import get_db_pool, get_pipeline
 
 logger = logging.getLogger("nexus.backend.uploads")
@@ -42,6 +43,16 @@ UPLOAD_EXPIRY_HOURS = 24
 MIN_CHUNK_SIZE   = 1 * 1024 * 1024           # 1 MB (smaller only for files below it)
 MAX_CHUNK_SIZE   = 50 * 1024 * 1024          # 50 MB
 MAX_TOTAL_CHUNKS = 4096
+
+
+def _parse_config(raw: Optional[str]) -> dict:
+    """The client's config JSON; anything unreadable counts as no config."""
+    try:
+        config = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return config if isinstance(config, dict) else {}
+
 
 # Process-local session state — upload_id → metadata dict
 _upload_sessions: dict[str, dict] = {}
@@ -82,6 +93,8 @@ async def init_chunked_upload(
         raise HTTPException(400, "Invalid file size")
     if body.file_size > MAX_UPLOAD_SIZE:
         raise HTTPException(413, f"File too large. Maximum {MAX_UPLOAD_SIZE // (1024**3)} GB.")
+    # Reject an impossible request now, not after a 2 GB upload.
+    resolve_scope(_parse_config(body.config).get("analysis") or {}, suffix)
 
     _purge_expired_uploads()
 
@@ -223,12 +236,9 @@ async def complete_chunked_upload(
         shutil.rmtree(chunk_dir, ignore_errors=True)
         _upload_sessions.pop(upload_id, None)
 
-    try:
-        config_dict = json.loads(session.get("config", "{}"))
-    except json.JSONDecodeError:
-        config_dict = {}
-
-    analysis_config      = config_dict.get("analysis", {})
+    config_dict          = _parse_config(session.get("config"))
+    analysis_config      = config_dict.get("analysis") or {}
+    scope                = resolve_scope(analysis_config, suffix)
     transcription_config = config_dict.get("transcription", {})
     meeting_type         = session.get("meeting_type") or config_dict.get("meeting_type", "sales_call")
     title                = session.get("title") or Path(session["filename"]).stem
@@ -239,16 +249,16 @@ async def complete_chunked_upload(
     # defaults to immediate deletion.
     retain_media         = bool(config_dict.get("retain_media", True))
     config_dict["retain_media"] = retain_media
+    config_dict["analysis_scope"] = scope.to_dict()
     # include_media_in_webhook is a programmatic-API-only feature (see /v1/analyze
     # in api/v1.py) — deliberately NOT exposed on this dashboard upload path, so
     # dashboard-originated sessions always behave exactly as before that feature
     # was added (immediate delete when retain_media=false, no webhook media buffer).
 
     try:
-        _is_lightweight = not analysis_config.get("run_behavioural", True)
         db_session = await create_session(
             title=title,
-            session_type="lightweight" if _is_lightweight else "recording",
+            session_type="lightweight" if scope.transcript_only else "recording",
             meeting_type=meeting_type,
             media_url=str(final_path.resolve()) if retain_media else None,
             user_id=current_user["id"],
@@ -287,6 +297,7 @@ async def complete_chunked_upload(
         "title":       title,
         "meeting_type": meeting_type,
         "file_size":   assembled_size,
+        "analysis":    scope.to_dict(),
     }
 
 
