@@ -120,6 +120,27 @@ Each person: Settings → Connectors → Add custom connector → `https://analy
 and sign in with the same Auth0 login as for the keyword connector. If you entered a Client ID and secret under
 Advanced settings there, enter the same ones here. The email must match their NEXUS account. On Team and Enterprise plans an owner adds it once.
 
+## Links to YouTube, Facebook, Instagram and X
+
+On by default: people can give Claude a link to a public video and NEXUS fetches it. Nothing has to be set. To change
+it, put any of these in `.env` and run `bash deploy.sh`:
+
+```bash
+VIDEO_SITES=youtube,facebook,instagram,x   # the sites that are allowed; leave one out to switch it off, "off" = none
+YTDLP_VERSION=2026.12.6                    # the download program's version
+```
+
+- **Only for videos people may use.** These sites' terms don't generally allow downloads without permission. Claude asks
+  each time whether the video is theirs or the owner has agreed, and NEXUS logs who confirmed which video.
+- **Only the audio is fetched.** One download runs at a time, up to 3 hours long.
+- **Only public videos.** Anything that needs a login, or that a site refuses, isn't fetched. NEXUS doesn't sign in or
+  try to get around a check. Sites refuse servers more often than home computers, so some links that play in a browser
+  won't work; people can upload the file instead.
+- **When links stop working**, the site has usually changed something. Set `YTDLP_VERSION` to the newest release on
+  [PyPI](https://pypi.org/project/yt-dlp/) and deploy.
+
+After the first deploy with this, people reconnect the connector in Claude to see the new tool.
+
 ## If something is wrong
 
 `docker logs behaviour-analysis-mcp` says which check failed.

@@ -15,7 +15,7 @@ from typing import Awaitable, Callable
 from fastapi import HTTPException, UploadFile
 
 from core.database import DEV_ORG_ID, create_session, update_session_status
-from services import media_fetch
+from services import media_fetch, video_sites
 from shared.models.analysis_scope import AnalysisScope
 
 logger = logging.getLogger("nexus.backend.session_launch")
@@ -116,24 +116,41 @@ async def create_session_and_dispatch(
 
 async def create_session_from_url(
     *, url: str, title: str, meeting_type: str, config_dict: dict, current_user: dict,
-    pipeline, pool, background_tasks, retain_media: bool = False,
+    pipeline, pool, background_tasks, retain_media: bool = False, rights_confirmed: bool = False,
 ) -> dict:
     """
     Like create_session_and_dispatch for a recording behind a link. The link is
     checked here, so a bad one is refused at once; the download itself runs as
-    the first step of the background job.
+    the first step of the background job. Links to video sites (YouTube, Facebook,
+    Instagram, X) need rights_confirmed.
     """
+    analysis_config = config_dict.get("analysis") or {}
+    file_stem = UPLOAD_DIR / str(_uuid_module.uuid4())
     try:
-        media = await media_fetch.probe(url, ALLOWED_SUFFIXES)
+        if site := video_sites.site_for(url):
+            if not rights_confirmed:
+                raise media_fetch.MediaFetchError(
+                    f"Confirm that this {site.label} video is yours, or that you have permission to use it.")
+            video = await video_sites.probe(site, url)
+            # Only what the request needs: the picture is ten times the size of the sound.
+            wants_video = AnalysisScope.from_config(analysis_config, has_video=True).video
+            suffix, name = (".mp4" if wants_video else ".m4a"), video.title
+            file_path = file_stem.with_suffix(suffix)
+            fetch = functools.partial(video_sites.download, video, file_path, video=wants_video)
+            logger.info("%s: user %s confirmed they may use it", video.url, current_user["id"])
+        else:
+            media = await media_fetch.probe(url, ALLOWED_SUFFIXES)
+            suffix, name = media.suffix, Path(media.filename).stem
+            file_path = file_stem.with_suffix(suffix)
+            fetch = functools.partial(media_fetch.download, media.url, file_path)
     except media_fetch.MediaFetchError as exc:
         raise HTTPException(400, str(exc))
-    scope = resolve_scope(config_dict.get("analysis") or {}, media.suffix)
-    file_path = UPLOAD_DIR / f"{_uuid_module.uuid4()}{media.suffix}"
+    scope = resolve_scope(analysis_config, suffix)
     return await _launch(
-        file_path=file_path, suffix=media.suffix, scope=scope, title=title or Path(media.filename).stem,
+        file_path=file_path, suffix=suffix, scope=scope, title=title or name,
         meeting_type=meeting_type, config_dict=config_dict, current_user=current_user, pipeline=pipeline,
         pool=pool, background_tasks=background_tasks, retain_media=retain_media,
-        fetch=functools.partial(media_fetch.download, media.url, file_path),
+        fetch=fetch,
     )
 
 

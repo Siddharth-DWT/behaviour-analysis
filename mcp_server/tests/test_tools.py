@@ -28,7 +28,7 @@ import core.api_keys as api_keys             # noqa: E402
 import core.rate_limit as rate_limit         # noqa: E402
 from dependencies import get_db_pool, get_pipeline, get_redis_repo  # noqa: E402
 
-from nexus_mcp import api as client_api, server  # noqa: E402
+from nexus_mcp import api as client_api, server, video_sites  # noqa: E402
 
 SID = "44444444-4444-4444-4444-444444444444"
 USER = {"id": "11111111-1111-1111-1111-111111111111", "role": "member", "org_id": None, "email": "a@b.c"}
@@ -179,9 +179,9 @@ def ok(name, **arguments):
     return result
 
 
-def start(path, transcript=False, audio=False, video=False, **more):
+def start(path, transcript=False, audio=False, **more):
     return call("analyze_recording", recording=str(path), transcript=transcript,
-                audio_analysis=audio, video_analysis=video, **more)
+                audio_analysis=audio, **more)
 
 
 @pytest.fixture
@@ -193,15 +193,16 @@ def audio_file(tmp_path):
 
 # ── starting an analysis ─────────────────────────────────────────────────────
 
-def test_the_three_choices_have_no_default():
+def test_the_choices_have_no_default_and_video_analysis_is_not_offered():
     async def go():
         async with create_connected_server_and_client_session(server.mcp._mcp_server) as session:
             return {t.name: t for t in (await session.list_tools()).tools}
     tools = asyncio.run(go())
     schema = tools["analyze_recording"].inputSchema
-    assert set(schema["required"]) == {"recording", "transcript", "audio_analysis", "video_analysis"}
+    assert set(schema["required"]) == {"recording", "transcript", "audio_analysis"}
     assert "ctx" not in schema["properties"]
     assert len(tools) == 9
+    assert "video_analysis" not in json.dumps([t.model_dump(mode="json") for t in tools.values()])
 
 
 def test_upload_arrives_intact_with_its_switches(backend, audio_file, monkeypatch):
@@ -233,30 +234,10 @@ def test_choosing_nothing_is_refused(backend, audio_file):
     assert error and "at least one" in message and backend.job is None
 
 
-def test_everything_on_an_audio_file_skips_video_and_says_so(backend, audio_file):
-    error, result = start(audio_file, transcript=True, audio=True, video=True)
-    assert not error and "skipped" in result["notes"][0]
-    assert result["running"]["video_analysis"] is False
-
-
-def test_video_only_on_an_audio_file_is_refused(backend, audio_file):
-    error, message = start(audio_file, video=True)
-    assert error and "audio file" in message and backend.job is None
-
-
-def test_video_analysis_uploads_the_video(backend, tmp_path):
-    f = tmp_path / "call.mp4"
-    f.write_bytes(b"video bytes")
-    error, result = start(f, video=True)
-    assert not error and "notes" in result                                # transcript made but not asked for
-    assert backend.job["video_path"] and backend.uploaded == b"video bytes"
-    assert backend.job["analysis_config"]["run_audio"] is False
-
-
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
 @pytest.mark.parametrize("name, codec, sent_as", [
     ("call.mp4", "aac", ".m4a"), ("call.webm", "libopus", ".ogg"), ("call.mov", "aac", ".m4a")])
-def test_without_video_analysis_only_the_sound_is_uploaded(backend, tmp_path, name, codec, sent_as):
+def test_only_the_sound_of_a_video_is_uploaded(backend, tmp_path, name, codec, sent_as):
     f = tmp_path / name
     video = ["-c:v", "libvpx"] if f.suffix == ".webm" else []
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:d=2", "-f", "lavfi",
@@ -287,7 +268,7 @@ def test_bad_paths_are_explained(backend, tmp_path, name, expected):
 
 def test_upload_link_from_claude_to_finished_recording(backend, monkeypatch):
     monkeypatch.setenv("NEXUS_API_URL", "http://nexus/")
-    link = ok("get_upload_link", transcript=True, audio_analysis=False, video_analysis=False, title="Attached")
+    link = ok("get_upload_link", transcript=True, audio_analysis=False, title="Attached")
     assert link["upload_page"].startswith("http://nexus/u/") and link["upload_page"] in link["if_you_have_the_file"]
     assert ok("get_status", session_id=link["upload_id"])["status"] == "waiting for the file to be uploaded"
 
@@ -303,8 +284,122 @@ def test_upload_link_from_claude_to_finished_recording(backend, monkeypatch):
 
 
 def test_upload_link_needs_a_choice(backend):
-    error, message = call("get_upload_link", transcript=False, audio_analysis=False, video_analysis=False)
+    error, message = call("get_upload_link", transcript=False, audio_analysis=False)
     assert error and "at least one" in message
+
+
+# ── video-site links, on the user's own computer ─────────────────────────────
+
+YT = "https://youtu.be/abcdefghijk?si=tracking"
+
+
+@pytest.fixture
+def ytdlp(monkeypatch, tmp_path):
+    """A stand-in for yt-dlp that records how it was called and does what `behave` says."""
+    script, calls = tmp_path / "fake_ytdlp.py", tmp_path / "calls.json"
+
+    def behave(code):
+        script.write_text(
+            "import json, sys, pathlib\n"
+            f"json.dump(sys.argv[1:], open({str(calls)!r}, 'w'))\n"
+            "folder = pathlib.Path(sys.argv[sys.argv.index('--paths') + 1])\n" + code, encoding="utf-8")
+        return lambda: json.loads(calls.read_text())
+    monkeypatch.setattr(video_sites, "_command", lambda: [sys.executable, str(script)])
+    return behave
+
+
+def test_the_audio_is_fetched_and_sent(backend, ytdlp):
+    called = ytdlp("(folder / 'My film ₹5.m4a').write_bytes(b'sound only')")
+    result = ok("analyze_video_link", url=YT, user_confirmed_permission=True, audio_analysis=False, key_terms=["ArcOne"])
+    assert backend.uploaded == b"sound only" and backend.job["video_path"] is None
+    assert result["title"] == "My film ₹5" == backend.job["title"]
+    assert backend.job["run_behavioural"] is False
+    assert backend.job["transcription_config"] == {"key_terms": ["ArcOne"]}
+    arguments = called()
+    assert arguments[-2:] == ["--", "https://www.youtube.com/watch?v=abcdefghijk"]
+    assert arguments[arguments.index("--use-extractors") + 1] == "youtube"     # never "any web page"
+    assert not any("cookie" in a for a in arguments)
+    assert not Path(arguments[arguments.index("--paths") + 1]).exists()       # nothing left on this computer
+
+
+def test_a_transcript_downloads_only_the_audio(backend, ytdlp):
+    called = ytdlp("(folder / 'f.m4a').write_bytes(b'sound')")
+    result = ok("analyze_video_link", url=YT, user_confirmed_permission=True, audio_analysis=True)
+    formats = called()[called().index("--format") + 1]
+    assert result["downloaded"] == "audio only" and "saved_video" not in result
+    assert formats.startswith("ba") and "bv" not in formats
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_saving_the_video_keeps_it_and_sends_only_the_sound(backend, ytdlp, monkeypatch, tmp_path):
+    (tmp_path / "Downloads").mkdir()
+    (tmp_path / "Downloads" / "Film.mp4").write_bytes(b"mine already")
+    monkeypatch.setattr(video_sites.Path, "home", staticmethod(lambda: tmp_path))
+    source = tmp_path / "real.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x360:d=2", "-f", "lavfi", "-i",
+                    "sine=d=2", "-c:a", "aac", str(source)], check=True)
+    ytdlp(f"import shutil; shutil.copy({str(source)!r}, folder / 'Film.mp4')")
+    result = ok("analyze_video_link", url=YT, user_confirmed_permission=True, audio_analysis=False,
+                save_video=True)
+    assert Path(result["saved_video"]).read_bytes() == source.read_bytes()
+    assert Path(result["saved_video"]).name == "Film (2).mp4"                  # nothing overwritten
+    assert (tmp_path / "Downloads" / "Film.mp4").read_bytes() == b"mine already"
+    assert backend.job["file_path"].endswith(".m4a") and len(backend.uploaded) < source.stat().st_size
+
+
+def test_a_video_link_needs_the_users_word_first(backend, ytdlp):
+    ytdlp("raise SystemExit('should not run')")
+    error, message = call("analyze_video_link", url=YT, user_confirmed_permission=False, audio_analysis=False)
+    assert error and "permission" in message and backend.job is None
+
+
+@pytest.mark.parametrize("output, expected", [
+    ("ERROR: [youtube] abcdefghijk: Sign in to confirm you're not a bot. Use --cookies", "not a bot"),
+    ("ERROR: [youtube] abcdefghijk: Private video", "logged in or allowed"),
+    ("ERROR: [twitter] 1: No video could be found in this tweet", "doesn't contain a video"),
+    ("ERROR: [youtube] abcdefghijk: Video unavailable", "Video unavailable"),
+])
+def test_a_sites_refusals_are_passed_on(backend, ytdlp, output, expected):
+    ytdlp(f"print({output!r}); sys.exit(1)")
+    error, message = call("analyze_video_link", url=YT, user_confirmed_permission=True, audio_analysis=False)
+    assert error and expected in message and "--cookies" not in message and backend.job is None
+
+
+@pytest.mark.parametrize("url, expected", [
+    ("https://youtube.com/playlist?list=PL123", "single YouTube video"),
+    ("https://www.youtube.com/watch?v=--exec", "single YouTube video"),
+    ("https://www.instagram.com/someone/", "single Instagram video"),
+    ("https://fb.watch/AbC123/", "copy the address"),                          # only the server opens share links
+    ("https://notyoutube.com/watch?v=abcdefghijk", "supported video site"), ("--exec=calc", "supported video site"),
+    ("file:///c:/x", "supported video site"), ("https://youtube.com.evil.io/watch?v=abcdefghijk", "supported video site")])
+def test_only_single_videos_on_known_sites(backend, ytdlp, url, expected):
+    ytdlp("raise SystemExit('should not run')")
+    error, message = call("analyze_video_link", url=url, user_confirmed_permission=True, audio_analysis=False)
+    assert error and expected in message and backend.job is None
+
+
+def test_a_fresh_winget_install_is_found_without_restarting(monkeypatch, tmp_path):
+    monkeypatch.setattr(video_sites.shutil, "which", lambda name: None)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    with pytest.raises(client_api.NexusError, match="isn't installed"):
+        video_sites._command()
+    for name in ("yt-dlp", "deno"):
+        folder = tmp_path / "Microsoft/WinGet/Packages" / f"Maker.{name}_x"
+        folder.mkdir(parents=True)
+        (folder / f"{name}.exe").write_bytes(b"")
+    program, option, runtime = video_sites._command()
+    assert program.endswith("yt-dlp.exe") and option == "--js-runtimes" and runtime.startswith("deno:")
+
+
+@pytest.mark.parametrize("url, site, address", [
+    ("https://m.youtube.com/live/abcdefghijk?x=1", "youtube", "https://www.youtube.com/watch?v=abcdefghijk"),
+    ("https://www.facebook.com/page/videos/123/?ref=x", "facebook", "https://www.facebook.com/watch/?v=123"),
+    ("https://www.instagram.com/reel/Cabc/?igsh=x", "Instagram", "https://www.instagram.com/reel/Cabc/"),
+    ("https://twitter.com/someone/status/123?s=20", "twitter", "https://x.com/i/status/123")])
+def test_each_site_gets_its_own_reader_and_the_plain_address(backend, ytdlp, url, site, address):
+    called = ytdlp("(folder / 'f.m4a').write_bytes(b'sound')")
+    ok("analyze_video_link", url=url, user_confirmed_permission=True, audio_analysis=False)
+    assert called()[-1] == address and called()[called().index("--use-extractors") + 1].startswith(site)
 
 
 # ── following it ─────────────────────────────────────────────────────────────
@@ -322,7 +417,7 @@ def test_status_while_running_failed_and_done(backend):
 
     backend.session["status"], backend.state = "completed", None         # Redis state can expire
     done = ok("get_status", session_id=SID)
-    assert done["ready"] and done["length"] == "2:05" and done["analysed"] == backend.scope
+    assert done["ready"] and done["length"] == "2:05" and "video_analysis" not in done["analysed"] and done["analysed"]["transcript"]
 
 
 def test_recordings_list_includes_transcript_only_ones(backend):
@@ -363,18 +458,9 @@ def test_audio_summary(backend):
     assert "head_nod" not in json.dumps(result)
 
 
-def test_video_summary_reports_expressions_not_feelings(backend):
-    backend.signals = [_signal("video", "facial_emotion", "angry", 0, 2000, 0.3),
-                       _signal("fusion", "voice_face_alignment", "congruent", 0, 2000)]
-    result = ok("get_video_analysis", session_id=SID)
-    (entry,) = result["video"]["Ana"]
-    assert entry["meaning"] == "brows lowered"
-
-
-@pytest.mark.parametrize("tool, channel", [("get_audio_analysis", "audio_analysis"),
-                                           ("get_video_analysis", "video_analysis")])
-def test_a_channel_that_was_off_is_not_reported_as_empty(backend, tool, channel):
-    backend.scope[channel] = False
+@pytest.mark.parametrize("tool", ["get_audio_analysis", "get_moments"])
+def test_an_analysis_that_was_off_is_not_reported_as_empty(backend, tool):
+    backend.scope["audio_analysis"] = False
     error, message = call(tool, session_id=SID)
     assert error and "was not run" in message
 
@@ -382,7 +468,7 @@ def test_a_channel_that_was_off_is_not_reported_as_empty(backend, tool, channel)
 def test_moments_filter_and_continue(backend):
     backend.signals = [_signal("voice", "filler_detection", "spike", m * 60_000, m * 60_000 + 5000)
                        for m in range(5)]
-    result = ok("get_moments", session_id=SID, channel="audio", signal="filler_detection",
+    result = ok("get_moments", session_id=SID, signal="filler_detection",
                 speaker="ana", start_minute=1, limit=2)
     assert result["found"] == 4 and [m["from"] for m in result["moments"]] == ["1:00", "2:00"]
     assert "minute 3.0" in result["more"]
@@ -449,7 +535,7 @@ def test_older_server_that_ignores_the_switches_is_reported(monkeypatch, tmp_pat
     monkeypatch.setattr(server, "client", lambda: old)
     f = tmp_path / "call.mp4"
     f.write_bytes(b"v")
-    error, result = start(f, video=True)
+    error, result = start(f, audio=True)
     assert not error and any("older version" in n for n in result["notes"])
 
 

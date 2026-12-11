@@ -171,6 +171,8 @@ class AnalyzeUrlIn(BaseModel):
     meeting_type: str = "internal"
     config: dict = Field(default_factory=dict)
     retain_media: bool = False
+    # Video sites only: the person says the video is theirs or that they may use it.
+    rights_confirmed: bool = False
 
 
 @router.post("/analyze-url")
@@ -184,11 +186,13 @@ async def analyze_url(
     """
     Like POST /v1/analyze, for a recording behind a public https link (direct
     download, Google Drive or Dropbox), up to 2 GB. `config` is the same object.
+    Public YouTube, Facebook, Instagram and X videos work too, with
+    rights_confirmed; only the audio is fetched unless video analysis is on.
     """
     result = await create_session_from_url(
         url=body.url, title=body.title, meeting_type=body.meeting_type, config_dict=body.config,
         current_user=current_user, pipeline=pipeline, pool=pool, background_tasks=background_tasks,
-        retain_media=body.retain_media,
+        retain_media=body.retain_media, rights_confirmed=body.rights_confirmed,
     )
     await record_usage(
         current_user.get("_api_key_id"), result.get("session_id"), "/v1/analyze-url", 202,

@@ -57,11 +57,11 @@ async def _extract_audio(source: Path, folder: Path) -> Path | None:
 
 
 @asynccontextmanager
-async def upload_source(path: Path, *, needs_video: bool) -> AsyncIterator[Path]:
-    """The file to upload: the original, or just its audio track when video isn't being analysed."""
+async def upload_source(path: Path) -> AsyncIterator[Path]:
+    """The file to upload: the original, or for a video just its audio track when ffmpeg can take it out."""
     with tempfile.TemporaryDirectory(prefix="nexus-mcp-") as folder:
         source = path
-        if is_video(path) and not needs_video:
+        if is_video(path):
             source = await _extract_audio(path, Path(folder)) or path
         if source.suffix.lower() not in AUDIO_SUFFIXES | VIDEO_SUFFIXES:
             raise NexusError(f"NEXUS can't take {source.suffix} files. Convert {path.name} to .mp4 first.")

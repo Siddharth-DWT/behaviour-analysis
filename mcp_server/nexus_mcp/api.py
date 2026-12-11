@@ -106,11 +106,14 @@ class NexusClient:
                     await on_progress(number + 1, total)
         return await self._request("POST", f"/uploads/{upload_id}/complete", repeatable=False)
 
-    async def submit_link(self, url: str, *, title: str, meeting_type: str, config: dict) -> dict:
+    async def submit_link(
+        self, url: str, *, title: str, meeting_type: str, config: dict, rights_confirmed: bool = False,
+    ) -> dict:
         """Have NEXUS download the recording itself. Returns the new session."""
         return await self._request("POST", "/v1/analyze-url", repeatable=False, json={
             "url": url, "title": title, "meeting_type": meeting_type,
             "config": config, "retain_media": config.get("retain_media", False),
+            **({"rights_confirmed": True} if rights_confirmed else {}),
         })
 
     async def create_upload_link(self, *, title: str, meeting_type: str, config: dict) -> dict:
@@ -155,19 +158,6 @@ class NexusClient:
             params={"agent": agent, "merged": "true", "limit": 50000},
         )
         return body["signals"]
-
-    async def video_signals(self, session_id: str) -> list[dict]:
-        """
-        Face, body and gaze signals. This endpoint (unlike /v1 signals) files a
-        face under the Speaker_N it was matched to.
-        """
-        body = await self._request(
-            "GET", f"/sessions/{session_id}/video-signals", params={"merged": "true"},
-        )
-        return [
-            {**s, "speaker_label": s["speaker_id"], "window_start_ms": s["start_ms"], "window_end_ms": s["end_ms"]}
-            for s in body["signals"] if s.get("agent") == "video"
-        ]
 
     async def report(self, session_id: str) -> dict:
         return (await self._request("GET", f"/v1/sessions/{session_id}/report"))["report"]

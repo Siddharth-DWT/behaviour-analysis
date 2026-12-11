@@ -64,6 +64,22 @@ def direct_link(url: str) -> str:
     return url.strip()
 
 
+async def _connect(client: httpx.AsyncClient, url: str, ips: list[str]) -> httpx.Response:
+    """GET `url` from the first of its checked addresses that answers; hosts list
+    several, and some may not be reachable from here (or need IPv6)."""
+    for i, ip in enumerate(ips):
+        pinned, headers, extensions = _pinned_request(url, ip)
+        # identity: a compressed reply would make the size limit meaningless
+        request = client.build_request(
+            "GET", pinned, headers={**headers, "Accept-Encoding": "identity"}, extensions=extensions)
+        try:
+            return await client.send(request, stream=True)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            if i == len(ips) - 1:
+                raise
+    raise MediaFetchError("The link's address could not be found.")
+
+
 @asynccontextmanager
 async def _open(url: str) -> AsyncIterator[httpx.Response]:
     """GET `url` as a stream, following redirects one checked hop at a time."""
@@ -75,11 +91,8 @@ async def _open(url: str) -> AsyncIterator[httpx.Response]:
                 ips = await validate_public_url(url, "The link")
             except HTTPException as exc:
                 raise MediaFetchError(str(exc.detail)) from exc
-            pinned, headers, extensions = _pinned_request(url, ips[0])
-            # identity: a compressed reply would make the size limit meaningless
-            async with client.stream(
-                "GET", pinned, headers={**headers, "Accept-Encoding": "identity"}, extensions=extensions,
-            ) as response:
+            response = await _connect(client, url, ips)
+            try:
                 if response.is_redirect:
                     url = urllib.parse.urljoin(url, response.headers.get("location", ""))
                     continue
@@ -95,6 +108,8 @@ async def _open(url: str) -> AsyncIterator[httpx.Response]:
                     )
                 yield response
                 return
+            finally:
+                await response.aclose()
     raise MediaFetchError("The link redirects too many times.")
 
 
@@ -105,19 +120,8 @@ def _filename(response: httpx.Response, url: str) -> str:
     return re.split(r"[\\/]", name)[-1]
 
 
-def _is_youtube(url: str) -> bool:
-    host = (urllib.parse.urlparse(url.strip()).hostname or "").lower()
-    return any(host == site or host.endswith("." + site)
-               for site in ("youtube.com", "youtu.be", "youtube-nocookie.com"))
-
-
 async def probe(url: str, allowed_suffixes: set[str]) -> RemoteMedia:
     """Check a link before accepting the job: reachable, a supported recording, not too big."""
-    if _is_youtube(url):
-        raise MediaFetchError(
-            "YouTube links can't be used: YouTube doesn't allow its videos to be downloaded this way. "
-            "If it is your video, upload the file itself."
-        )
     url = direct_link(url)
     try:
         async with _open(url) as response:

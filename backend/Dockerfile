@@ -84,6 +84,13 @@ RUN python /tmp/convert_model_to_onnx.py && rm /tmp/convert_model_to_onnx.py
 #   With LLM_PROVIDER=openai the embedding path uses the OpenAI API; SentenceTransformer
 #   is never instantiated.
 
+# ── yt-dlp + Deno: links to video sites (services/video_sites.py) ────────────
+# These sites change often, so yt-dlp needs updating: set YTDLP_VERSION in .env and
+# deploy. Last on purpose, so an update doesn't rebuild the layers above.
+COPY --from=denoland/deno:bin-2.9.9 /deno /usr/local/bin/deno
+ARG YTDLP_VERSION=2026.12.6
+RUN pip install --no-cache-dir "yt-dlp[default]==${YTDLP_VERSION}"
+
 ENV PYTHONPATH=/app
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1

@@ -142,7 +142,9 @@ Pass as a JSON **string** in the `config` form field:
 
 **Recordings behind a link:** `POST /v1/analyze-url` takes JSON `{url, title, meeting_type, config, retain_media}` with the
 same `config` object. The link must be https and open to anyone who has it: a direct download, Google Drive or Dropbox,
-up to 2 GB. A bad link returns `400` with the reason.
+up to 2 GB. A bad link returns `400` with the reason. Public YouTube, Facebook,
+Instagram and X videos work too (unless the server's `VIDEO_SITES` setting leaves the site out) and need
+`"rights_confirmed": true`: the caller confirms the video is theirs or that they may use it.
   When `false` **and** you haven't set `transcription.model_preference` yourself, the transcription
   backend defaults to **Parakeet** instead of the normal AssemblyAI-first cascade — faster/cheaper
   for pure transcription. Set `transcription.model_preference` explicitly to override this.

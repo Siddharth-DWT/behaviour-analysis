@@ -30,22 +30,6 @@ MEANINGS: dict[str, str] = {
     "strategic_pause": "a pause within the person's turn; whether it was deliberate isn't known",
     "emotional_intensity:suppressed": "few emotional words; not evidence of hiding emotion",
     "power_language_score": "direct wording versus hedging",
-    "facial_emotion:angry": "brows lowered",
-    "facial_emotion:sad": "lip corners down",
-    "facial_emotion:happy": "smiling",
-    "facial_emotion:surprised": "eyes widened",
-    "facial_emotion:disgusted": "nose wrinkled",
-    "facial_emotion:fearful": "eyes widened, inner brows raised",
-    "facial_emotion:contempt": "one-sided lip raise",
-    "facial_stress": "brow and face tension",
-    "self_touch": "touched their face or body; not evidence of anxiety",
-    "body_fidgeting": "restless movement; not evidence of anxiety",
-    "hidden_disagreement": "head and body movement differed",
-    "tone_face_masking": "voice and face differed; not evidence of hiding anything",
-    "stress_suppression": "voice and face differed; not evidence of hiding anything",
-    "emotional_suppression": "voice and face differed; not evidence of hiding anything",
-    "false_confidence": "hedged wording while looking away",
-    "deception_cluster": "several inconsistencies; exploratory, not evidence of lying",
 }
 
 

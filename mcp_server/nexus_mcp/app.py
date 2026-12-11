@@ -23,6 +23,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from nexus_mcp.api import NexusClient, NexusError
 from nexus_mcp.auth import verifier_from_env
+from nexus_mcp.video_links import SITES
 
 
 def _env(name: str, default: str = "") -> str:
@@ -34,6 +35,10 @@ def _enabled(name: str, default: bool) -> bool:
 
 
 HOSTED = _env("MCP_TRANSPORT", "stdio").lower() in ("http", "streamable-http")
+# Sites whose video links people may give: all unless set, "off" = none. Hosted, the
+# backend does the downloading and checks its own copy of this setting too.
+VIDEO_SITES = frozenset(SITES) & {
+    name.strip() for name in _env("VIDEO_SITES", ",".join(SITES)).lower().split(",")}
 
 
 def build_server(instructions: str) -> FastMCP:

@@ -105,6 +105,8 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      args:
+        YTDLP_VERSION: ${YTDLP_VERSION:-2026.12.6}
     container_name: behaviour-analysis-backend
     restart: unless-stopped
     ports:
@@ -165,6 +167,8 @@ services:
       # ── Hosted MCP server (mcp_server/) — shared secret, see mcp_server/HOSTING.md
       - MCP_SERVICE_TOKEN=${MCP_SERVICE_TOKEN:-}
       - MCP_AUTO_CREATE_ACCOUNTS=${MCP_AUTO_CREATE_ACCOUNTS:-}
+      # ── Links to video sites ("off" = none; only for videos people may use) ───
+      - VIDEO_SITES=${VIDEO_SITES:-youtube,facebook,instagram,x}
       # ── CORS ─────────────────────────────────────────────────────────────────
       - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://localhost:3006,http://localhost:5173}
     volumes:
@@ -220,6 +224,7 @@ services:
       - MCP_ALLOWED_DOMAINS=${MCP_ALLOWED_DOMAINS:-}
       - MCP_REQUIRED_SCOPES=${MCP_REQUIRED_SCOPES:-}
       - LOG_LEVEL=${MCP_LOG_LEVEL:-INFO}
+      - VIDEO_SITES=${VIDEO_SITES:-youtube,facebook,instagram,x}
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]

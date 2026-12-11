@@ -231,6 +231,23 @@ def _probe(url):
     return run(media_fetch.probe(url, launch.ALLOWED_SUFFIXES))
 
 
+def test_the_next_address_is_tried_when_one_is_unreachable(monkeypatch):
+    tried, real = [], httpx.AsyncClient
+
+    async def validate(url, label):
+        return ["2606:50c0:8000::154", "185.199.108.133"]
+
+    def answer(request):
+        tried.append(request.url.host)
+        if ":" in request.url.host:
+            raise httpx.ConnectError("no route", request=request)
+        return httpx.Response(200, content=b"x")
+    monkeypatch.setattr(media_fetch, "validate_public_url", validate)
+    monkeypatch.setattr(media_fetch.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(answer)))
+    assert _probe("https://a.example/x.mp3").suffix == ".mp3"
+    assert tried == ["2606:50c0:8000::154", "185.199.108.133"]
+
+
 def test_a_redirect_to_a_private_address_is_refused(web):
     web["a.example/x.mp3"] = httpx.Response(302, headers={"location": "https://db.internal/x.mp3"})
     with pytest.raises(media_fetch.MediaFetchError, match="non-public"):
@@ -325,11 +342,3 @@ def test_a_failed_download_fails_the_session_with_its_reason(web, tmp_path):
         num_speakers=None, pool=None, org_id="o", user_id="u",
         fetch=lambda: media_fetch.download("https://a.example/x.mp3", tmp_path / "x.mp3")))
     assert "HTTP 404" in failed["error"]
-
-
-@pytest.mark.parametrize("url", ["https://youtu.be/abc?si=x", "https://www.youtube.com/watch?v=abc",
-                                 "https://m.youtube.com/shorts/abc"])
-def test_youtube_links_say_what_to_do_instead(url):
-    with pytest.raises(media_fetch.MediaFetchError, match="upload the file itself"):
-        run(media_fetch.probe(url, launch.ALLOWED_SUFFIXES))
-    assert not media_fetch._is_youtube("https://notyoutube.com/a.mp3")

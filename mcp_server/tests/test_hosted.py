@@ -36,7 +36,7 @@ def _free_port():
 
 
 @pytest.fixture(scope="module")
-def world():
+def world(tmp_path_factory):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -75,8 +75,11 @@ def world():
 
     port = _free_port()
     audience = f"http://127.0.0.1:{port}/mcp"
+    # To a file, not a pipe: nobody reads it while the tests run, and a full pipe
+    # makes the server stop in the middle of a log line.
+    log = tmp_path_factory.mktemp("server") / "log.txt"
     process = subprocess.Popen(
-        [sys.executable, "-m", "nexus_mcp"], cwd=ROOT, stderr=subprocess.PIPE,
+        [sys.executable, "-m", "nexus_mcp"], cwd=ROOT, stderr=log.open("wb"),
         env=_environment(MCP_PORT=str(port), MCP_OAUTH_AUDIENCE=audience, NEXUS_API_URL=upstream_url,
                          MCP_OAUTH_JWKS_URI=f"{upstream_url}/jwks.json"),
     )
@@ -85,9 +88,9 @@ def world():
             httpx.get(audience, timeout=1)
             break
         except httpx.TransportError:
-            assert process.poll() is None, process.stderr.read().decode()
+            assert process.poll() is None, log.read_text(errors="replace")
             time.sleep(0.1)
-    yield {"url": audience, "base": f"http://127.0.0.1:{port}", "seen": seen}
+    yield {"url": audience, "base": f"http://127.0.0.1:{port}", "seen": seen, "log": log}
     process.terminate()
     upstream.shutdown()
 
@@ -133,7 +136,9 @@ def test_without_a_token_clients_are_sent_to_sign_in(world):
 
 
 def test_a_good_token_gets_in(world):
-    assert _post(world, _token(world)).status_code == 200
+    reply = _post(world, _token(world))
+    assert reply.status_code == 200
+    assert "get_upload_link" in reply.text and "analyze_video_link" in reply.text
 
 
 @pytest.mark.parametrize("why, changes", [
@@ -180,7 +185,7 @@ def test_a_token_without_an_email_reads_nothing(world):
 
 # ── recordings by link ───────────────────────────────────────────────────────
 
-CHOICES = {"transcript": True, "audio_analysis": True, "video_analysis": True}
+CHOICES = {"transcript": True, "audio_analysis": True}
 
 
 @pytest.mark.parametrize("path", ["C:\\Recordings\\call.mp4", "/etc/passwd.mp3", "file:///etc/hosts.mp3"])
@@ -202,7 +207,6 @@ def test_a_link_is_passed_to_nexus_for_that_person(world):
     assert not error
     path, email, body = world["seen"][-1]
     assert (path, email, body["url"]) == ("/v1/analyze-url", "ana@team.com", "https://files.example/call.mp3")
-    assert "skipped" in json.loads(text)["notes"][0]                       # NEXUS found it was audio
 
 
 # ── refusing to run open ─────────────────────────────────────────────────────
@@ -214,3 +218,57 @@ def test_it_will_not_start_half_configured(missing):
     env[missing] = ""
     done = subprocess.run([sys.executable, "-m", "nexus_mcp"], cwd=ROOT, env=env, capture_output=True, timeout=60)
     assert done.returncode != 0 and missing.encode() in done.stderr
+
+
+# ── video-site links ─────────────────────────────────────────────────────────
+
+def _in_hosted_mode(code, **env):
+    """Run `code` in a fresh process configured like the hosted server."""
+    done = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, timeout=60,
+                          env=_environment(MCP_OAUTH_AUDIENCE="https://n.example/mcp", **env))
+    assert done.returncode == 0, done.stderr.decode()
+    return json.loads(done.stdout)
+
+
+LIST = """
+import asyncio, json
+from nexus_mcp import server
+tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+tool = tools.get("analyze_video_link")
+print(json.dumps([tool.inputSchema if tool else None, server.mcp.instructions]))
+"""
+
+
+def test_video_links_are_on_unless_switched_off():
+    schema, instructions = _in_hosted_mode(LIST, VIDEO_SITES="off")
+    assert schema is None and "analyze_video_link" not in instructions and "can't be used" in instructions
+    _, instructions = _in_hosted_mode(LIST, VIDEO_SITES="facebook, x")
+    assert "public Facebook and X link" in instructions
+    schema, instructions = _in_hosted_mode(LIST, VIDEO_SITES="")
+    assert "public YouTube, Facebook, Instagram and X link use analyze_video_link" in instructions
+    assert {"url", "user_confirmed_permission", "audio_analysis"} == set(schema["required"])
+    assert "save_video" not in schema["properties"]                         # there is no Downloads folder there
+
+
+CALL = """
+import asyncio, json
+from nexus_mcp import server
+sent = []
+class Nexus:
+    async def submit_link(self, url, **kw):
+        sent.append([url, kw]); return {"session_id": "s", "title": "Film"}
+server.client = lambda: Nexus()
+async def go(allowed, url="https://fb.watch/abc/"):
+    try: return (await server.analyze_video_link_hosted(url, allowed, False))["session_id"]
+    except server.NexusError as e: return str(e)
+print(json.dumps([asyncio.run(go(False)), len(sent), asyncio.run(go(True)), sent, asyncio.run(go(True, "https://x.com/a/status/1")), len(sent)]))
+"""
+
+
+def test_a_video_link_is_passed_on_only_with_permission_and_if_its_site_is_on():
+    refused, sent_before, session, sent, switched_off, sent_after = _in_hosted_mode(CALL, VIDEO_SITES="facebook")
+    assert "permission" in refused and sent_before == 0 and session == "s"
+    (url, options), = sent
+    assert "Only Facebook links" in switched_off and sent_after == 1
+    assert url == "https://fb.watch/abc/" and options["rights_confirmed"] is True
+    assert options["config"]["analysis"]["run_video"] is False

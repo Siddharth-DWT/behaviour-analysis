@@ -12,7 +12,9 @@ import functools
 import logging
 import os
 import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Annotated, Any, Awaitable, Callable, Literal, Optional
 
 from mcp.server.fastmcp import Context
@@ -22,18 +24,20 @@ from pydantic import Field
 
 from nexus_mcp import summary
 from nexus_mcp.api import NexusError
-from nexus_mcp.app import HOSTED, build_server, client, public_address
+from nexus_mcp.app import HOSTED, VIDEO_SITES, build_server, client, public_address
 from nexus_mcp.media import find_recording, is_video, upload_source
+from nexus_mcp.video_links import labels
+from nexus_mcp.video_sites import check, download, save_copy
 
 INSTRUCTIONS = """\
-NEXUS transcribes recordings and analyses how people spoke (audio) and looked (video).
+NEXUS transcribes recordings and analyses how people spoke. Video files are fine, but only their sound is used: faces and
+body language aren't analysed here.
 
 If the user attached a recording to the chat, or has a file you can't open by path, use get_upload_link. Don't put
-their recording on Google Drive or make it public to get it here. YouTube links can't be used.
+their recording on Google Drive or make it public to get it here. {video_sites}
 
-Before calling analyze_recording or get_upload_link, know which of the three the user wants: transcript, audio analysis,
-video analysis. If they said "everything", turn all three on. If it isn't clear, ask. Video analysis takes
-about as long as the recording itself; a transcript or audio analysis takes a few minutes.
+Before calling analyze_recording or get_upload_link, know whether the user wants the transcript, the audio analysis or
+both. If they said "everything", turn both on. If it isn't clear, ask. Either takes a few minutes.
 
 analyze_recording returns a session_id at once; get_upload_link returns an upload_id that works the same way. Use get_status to see when it is ready, then read the results.
 
@@ -45,8 +49,6 @@ MeetingType = Literal["internal", "client_meeting", "sales_call", "interview", "
 SessionId = Annotated[str, Field(description="The session_id from analyze_recording or list_recordings")]
 Transcript = Annotated[bool, Field(description="Does the user want the transcript?")]
 AudioAnalysis = Annotated[bool, Field(description="Does the user want voice, language and conversation analysis?")]
-VideoAnalysis = Annotated[bool, Field(
-    description="Does the user want face, body-language and gaze analysis? Video files only; slow")]
 Title = Annotated[str, Field(description="Name for the recording; defaults to the file name")]
 Meeting = Annotated[MeetingType, Field(
     description="Sets speaker roles and what is extracted, not how behaviour is measured")]
@@ -68,7 +70,11 @@ MAX_WAIT_SECONDS = 60
 READY_STEPS = {"entity_extraction", "knowledge_graph", "completed"}
 FINISHED = {"completed", "partial"}
 
-mcp = build_server(INSTRUCTIONS)
+mcp = build_server(INSTRUCTIONS.replace(
+    "{video_sites}",
+    f"For a public {labels(VIDEO_SITES)} link use analyze_video_link, after asking whether the video is theirs or they "
+    "have permission to use it." if VIDEO_SITES else "Links to video sites such as YouTube can't be used.",
+))
 
 # A hosted server can't see the user's files, and must never open a path on its own disk for them.
 RECORDING_HELP = (
@@ -117,18 +123,18 @@ def _result(session: dict, **content: Any) -> dict:
 
 # ── start ────────────────────────────────────────────────────────────────────
 
-def _check_choice(transcript: bool, audio: bool, video: bool) -> None:
-    if not (transcript or audio or video):
-        raise NexusError("Choose at least one of transcript, audio_analysis and video_analysis.")
+def _check_choice(transcript: bool, audio: bool) -> None:
+    if not (transcript or audio):
+        raise NexusError("Choose at least one of transcript and audio_analysis.")
 
 
 def _config(
-    audio: bool, video: bool, num_speakers: Optional[int], language: Optional[str], keep_recording: bool,
+    audio: bool, num_speakers: Optional[int], language: Optional[str], keep_recording: bool,
     key_terms: Optional[list[str]],
 ) -> dict[str, Any]:
-    """The backend's config object for what the user chose."""
+    """The backend's config object for what the user chose. Video analysis is never run from here."""
     config: dict[str, Any] = {
-        "analysis": {"run_behavioural": audio or video, "run_audio": audio, "run_video": video},
+        "analysis": {"run_behavioural": audio, "run_audio": audio, "run_video": False},
         "retain_media": keep_recording,
     }
     if num_speakers:
@@ -146,7 +152,6 @@ async def analyze_recording(
     recording: Annotated[str, Field(description=RECORDING_HELP)],
     transcript: Transcript,
     audio_analysis: AudioAnalysis,
-    video_analysis: VideoAnalysis,
     title: Title = "",
     meeting_type: Meeting = "internal",
     num_speakers: Speakers = None,
@@ -158,7 +163,7 @@ async def analyze_recording(
     Start processing a recording from a link (or, on the user's own computer, a file path). Returns a session_id
     without waiting for the result. For a file attached to the chat, use get_upload_link instead.
     """
-    _check_choice(transcript, audio_analysis, video_analysis)
+    _check_choice(transcript, audio_analysis)
     by_link = recording.strip().lower().startswith(("https://", "http://"))
     if HOSTED and not by_link:
         raise NexusError(
@@ -168,13 +173,7 @@ async def analyze_recording(
     path = None if by_link else find_recording(recording)
 
     notes = []
-    if path and video_analysis and not is_video(path):
-        if not (transcript or audio_analysis):
-            raise NexusError(f"{path.name} is an audio file, so there is no video to analyse.")
-        video_analysis = False
-        notes.append("Video analysis was skipped: this is an audio file.")
-
-    config = _config(audio_analysis, video_analysis, num_speakers, language, keep_recording, key_terms)
+    config = _config(audio_analysis, num_speakers, language, keep_recording, key_terms)
 
     async def progress(done: int, total: int) -> None:
         await ctx.report_progress(done, total, f"Uploading {path.name}")
@@ -184,28 +183,19 @@ async def analyze_recording(
         started = await client().submit_link(
             recording.strip(), title=title, meeting_type=meeting_type, config=config,
         )
-        # The server knows the file type; here it was only a link.
-        if video_analysis and not (started.get("analysis") or {}).get("video_analysis"):
-            video_analysis = False
-            notes.append("Video analysis was skipped: the link is to an audio file.")
     else:
-        # The switches need the matching backend. Audio-only doesn't when the audio
-        # track is uploaded on its own, so it works against an older server too.
-        async with upload_source(path, needs_video=video_analysis) as source:
+        async with upload_source(path) as source:
             sent_video = is_video(source)
             started = await client().submit(
                 source, title=title or path.stem, meeting_type=meeting_type, config=config, on_progress=progress,
             )
-    if "analysis" not in started and sent_video and audio_analysis != video_analysis:
-        notes.append(
-            "This NEXUS server is an older version that ignores the audio/video switches, so it is running "
-            "both. Update the server to use them."
-        )
+    if "analysis" not in started and sent_video and audio_analysis:
+        notes.append("This NEXUS server is an older version that also analyses the picture, which takes longer. Update it.")
 
     result: dict[str, Any] = {
         "session_id": started["session_id"],
         "status": "processing",
-        "running": {"transcript": True, "audio_analysis": audio_analysis, "video_analysis": video_analysis},
+        "running": {"transcript": True, "audio_analysis": audio_analysis},
         "next": "Call get_status with this session_id until it is ready.",
     }
     if not transcript:
@@ -215,11 +205,103 @@ async def analyze_recording(
     return result
 
 
+VideoLink = Annotated[str, Field(description=f"Link to one public video on {labels(VIDEO_SITES) or 'a video site'}")]
+PermissionGiven = Annotated[bool, Field(
+    description="True only if the user has said, in this chat, that the video is theirs or that its owner allowed "
+                "this. Ask them; never assume it, and a video being public is not permission")]
+
+
+def _need_permission(given: bool) -> None:
+    if not given:
+        raise NexusError("Ask the user whether the video is theirs or its owner has given permission, then try again.")
+
+
+def _need_site(url: str) -> None:
+    if check(url).key not in VIDEO_SITES:
+        raise NexusError(f"Only {labels(VIDEO_SITES)} links are switched on here. For another video, use the file itself.")
+
+
+async def analyze_video_link(
+    ctx: Context,
+    url: VideoLink,
+    user_confirmed_permission: PermissionGiven,
+    audio_analysis: AudioAnalysis,
+    save_video: Annotated[bool, Field(
+        description="Does the user want the full video saved in their Downloads folder?")] = False,
+    title: Annotated[str, Field(description="Name for the recording; defaults to the video's title")] = "",
+    meeting_type: Meeting = "internal",
+    num_speakers: Speakers = None,
+    language: Language = None,
+    key_terms: KeyTerms = None,
+) -> dict:
+    """
+    Fetch a public YouTube, Facebook, Instagram or X video through this computer and start processing it in NEXUS.
+    Always makes a transcript. Downloads only the audio unless save_video is on.
+    """
+    _need_permission(user_confirmed_permission)
+    _need_site(url)
+    saved = None
+    with tempfile.TemporaryDirectory(prefix="nexus-mcp-video-") as folder:
+        await ctx.report_progress(0, 2, "Downloading the video" if save_video else "Downloading the audio")
+        path = await download(url, Path(folder), video=save_video)
+        if save_video:
+            saved = await asyncio.to_thread(save_copy, path)
+        await ctx.report_progress(1, 2, "Sending it to NEXUS")
+        async with upload_source(path) as source:
+            started = await client().submit(
+                source, title=title or path.stem, meeting_type=meeting_type,
+                config=_config(audio_analysis, num_speakers, language, False, key_terms),
+            )
+    return {
+        "session_id": started["session_id"], "title": title or path.stem, "status": "processing",
+        "downloaded": "full video" if save_video else "audio only",
+        **({"saved_video": str(saved)} if saved else {}),
+        "running": {"transcript": True, "audio_analysis": audio_analysis},
+        "next": "Call get_status with this session_id until it is ready.",
+    }
+
+
+async def analyze_video_link_hosted(
+    url: VideoLink,
+    user_confirmed_permission: PermissionGiven,
+    audio_analysis: AudioAnalysis,
+    title: Annotated[str, Field(description="Name for the recording; defaults to the video's title")] = "",
+    meeting_type: Meeting = "internal",
+    num_speakers: Speakers = None,
+    language: Language = None,
+    key_terms: KeyTerms = None,
+    keep_recording: KeepRecording = False,
+) -> dict:
+    """
+    Have NEXUS fetch a public YouTube, Facebook, Instagram or X video and process it. Always makes a transcript.
+    Fetches only the audio. Returns a session_id without waiting.
+    """
+    _need_permission(user_confirmed_permission)
+    _need_site(url)
+    started = await client().submit_link(
+        url.strip(), title=title, meeting_type=meeting_type, rights_confirmed=True,
+        config=_config(audio_analysis, num_speakers, language, keep_recording, key_terms),
+    )
+    return {
+        "session_id": started["session_id"], "title": started.get("title"), "status": "processing",
+        "running": {"transcript": True, "audio_analysis": audio_analysis},
+        "next": "Call get_status with this session_id until it is ready.",
+    }
+
+
+_video_link_tool = tool(
+    name="analyze_video_link",
+    annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=True),
+)
+if VIDEO_SITES:
+    # Through the NEXUS server when hosted, otherwise through the user's own computer.
+    _video_link_tool(analyze_video_link_hosted if HOSTED else analyze_video_link)
+
+
 @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
 async def get_upload_link(
     transcript: Transcript,
     audio_analysis: AudioAnalysis,
-    video_analysis: VideoAnalysis,
     title: Title = "",
     meeting_type: Meeting = "internal",
     num_speakers: Speakers = None,
@@ -231,10 +313,10 @@ async def get_upload_link(
     Get a private, one-time link for sending a recording to NEXUS: use it when the user attached a file to the chat
     or has it on their device. Nothing is shared publicly. Processing starts by itself once the file arrives.
     """
-    _check_choice(transcript, audio_analysis, video_analysis)
+    _check_choice(transcript, audio_analysis)
     link = await client().create_upload_link(
         title=title, meeting_type=meeting_type,
-        config=_config(audio_analysis, video_analysis, num_speakers, language, keep_recording, key_terms),
+        config=_config(audio_analysis, num_speakers, language, keep_recording, key_terms),
     )
     page = public_address() + link["path"]
     return {
@@ -297,7 +379,7 @@ async def get_status(
     result["speakers"] = session.get("speaker_count")
     result["report_available"] = session.get("has_report")
     if session.get("analysis"):
-        result["analysed"] = session["analysis"]
+        result["analysed"] = {k: v for k, v in session["analysis"].items() if k != "video_analysis"}
     if status == "partial":
         result["warning"] = "Part of the analysis failed, so some results may be missing."
     return result
@@ -350,22 +432,8 @@ async def get_audio_analysis(session_id: SessionId) -> dict:
 
 
 @tool(annotations=READ_ONLY)
-async def get_video_analysis(session_id: SessionId) -> dict:
-    """Summarise each person's facial expression, body language and gaze, with the strongest moments."""
-    session = await _ready_session(session_id, "video_analysis")
-    signals, names = await asyncio.gather(
-        client().video_signals(session_id), client().speaker_names(session_id),
-    )
-    if not signals:
-        return _result(session, note="No video signals: no face was visible, or video was not analysed.")
-    return _result(session, video=summary.summarise(signals, names))
-
-
-@tool(annotations=READ_ONLY)
 async def get_moments(
     session_id: SessionId,
-    channel: Annotated[Literal["audio", "video", "combined"], Field(
-        description='"combined" is where voice, words, face and body are compared; needs audio and video')],
     signal: Annotated[str, Field(
         description='Only this signal, as named in the summaries, e.g. "filler_detection"')] = "",
     speaker: Annotated[str, Field(description="Only this person: name or label such as Speaker_0")] = "",
@@ -373,15 +441,10 @@ async def get_moments(
     end_minute: Annotated[Optional[float], Field(ge=0)] = None,
     limit: Annotated[int, Field(ge=1, le=100)] = 50,
 ) -> dict:
-    """List individual signals with timestamps, to look closely at one signal, person or stretch of time."""
-    session = await _ready_session(session_id)
-    if channel == "audio":
-        signals = [s for group in (await _audio_signals(session_id)).values() for s in group]
-    elif channel == "video":
-        signals = await client().video_signals(session_id)
-    else:
-        signals = await client().signals(session_id, "fusion")
-    names = await client().speaker_names(session_id)
+    """List individual voice, language and conversation signals with timestamps, to look closely at one signal, person or stretch of time."""
+    session = await _ready_session(session_id, "audio_analysis")
+    by_agent, names = await asyncio.gather(_audio_signals(session_id), client().speaker_names(session_id))
+    signals = [s for group in by_agent.values() for s in group]
     return _result(session, **summary.moments(
         signals, names, signal_type=signal, speaker=speaker,
         start_minute=start_minute, end_minute=end_minute, limit=limit,
