@@ -71,8 +71,8 @@ anyone Auth0 lets in; leaving it empty turns this off. Removing someone from the
 
 These accounts have no password. To use the dashboard as well, people choose **Forgot password** on its sign-in page.
 
-Then deploy as usual, or run `docker compose up -d --build backend mcp`. The backend needs recreating too, because it
-reads the same `MCP_SERVICE_TOKEN`.
+Then run `bash deploy.sh`. It checks these settings first, and restarts the backend too, which reads the same
+`MCP_SERVICE_TOKEN`.
 
 ## 3. The web server
 

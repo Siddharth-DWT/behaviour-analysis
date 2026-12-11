@@ -58,6 +58,22 @@ curl http://localhost:8000/sessions -H "Authorization: Bearer {token}"
 
 See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for full setup instructions.
 
+## Updating a server
+
+```bash
+bash deploy.sh
+```
+
+Gets the latest code of the branch that is checked out, builds it, backs up the database, applies the database updates
+it doesn't have yet, starts the new version and checks that it works. It stops at the first problem, and running it
+again is safe. `bash backend/scripts/run_migrations.sh --status` lists which database updates are in.
+
+Backups go to `~/nexus-backups`, and the last 7 are kept. To restore one:
+
+```bash
+docker exec -i behaviour-analysis-postgres pg_restore -U nexus -d nexus --clean --if-exists < backup.dump
+```
+
 ## Documentation
 
 | Document | What It Covers |
