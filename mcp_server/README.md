@@ -67,8 +67,8 @@ claude.ai in the browser can't run programs on your computer. For that, use the 
   NEXUS address in Claude under Settings → Capabilities → network access.
 - **Links:** you can give an https link instead of a file: a direct download, or a Google Drive or Dropbox file that
   anyone with the link can open.
-- **YouTube, Facebook, Instagram and X links** to public videos work, for videos that are yours or that you have
-  permission to use; Claude asks first. Only the audio is downloaded, unless you ask for the video too:
+- **YouTube, Facebook, Instagram and X links** to public videos work. Only the audio is downloaded, unless you ask for the video
+  too; then Claude asks whether it's yours or you have permission to download it:
   the hosted version then gives you a private download link, and on your own computer it's saved in your Downloads folder. If a site refuses, or wants a login, it stops; use the file.
   On your own computer this needs two free programs: `winget install --source winget --id yt-dlp.yt-dlp` and
   `winget install --source winget --id DenoLand.Deno` (Mac: `brew install yt-dlp deno`). The hosted version has them.

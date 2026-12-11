@@ -4,9 +4,9 @@ Fetch a public video, or only its audio, from YouTube, Facebook, Instagram or X
 for POST /v1/analyze-url.
 
 VIDEO_SITES lists the sites that are on (all four unless set; "off" = none).
-These sites' terms don't generally allow downloads without permission, so each
-request must carry the person's confirmation that the video is theirs or that
-they may use it, and that is logged. One download runs at a time. No sign-in,
+These sites' terms don't generally allow downloads without permission. For a
+transcript the file is deleted afterwards; keeping a copy needs the person's
+confirmation that the video is theirs or that they may. Who asked is logged. One download runs at a time. No sign-in,
 cookies or tricks: when a site refuses, the job fails with its reason.
 """
 from __future__ import annotations

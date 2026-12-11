@@ -171,7 +171,7 @@ class AnalyzeUrlIn(BaseModel):
     meeting_type: str = "internal"
     config: dict = Field(default_factory=dict)
     retain_media: bool = False
-    # Video sites only: the person says the video is theirs or that they may use it.
+    # Video sites, when keeping a copy: the person says the video is theirs or that they may.
     rights_confirmed: bool = False
     # Keep the file itself, for POST /v1/sessions/{id}/download-link. From a video site: the full video.
     save_video: bool = False
@@ -188,9 +188,9 @@ async def analyze_url(
     """
     Like POST /v1/analyze, for a recording behind a public https link (direct
     download, Google Drive or Dropbox), up to 2 GB. `config` is the same object.
-    Public YouTube, Facebook, Instagram and X videos work too, with
-    rights_confirmed; only the audio is fetched unless video analysis or
-    save_video is on.
+    Public YouTube, Facebook, Instagram and X videos work too; only the audio is
+    fetched unless video analysis or save_video is on. Keeping a copy
+    (save_video, retain_media) needs rights_confirmed.
     """
     result = await create_session_from_url(
         url=body.url, title=body.title, meeting_type=body.meeting_type, config_dict=body.config,

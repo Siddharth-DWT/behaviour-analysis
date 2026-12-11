@@ -4,8 +4,8 @@ yt-dlp on the user's own computer.
 
 The hosted server doesn't use this: there the NEXUS backend fetches the video. These
 sites' terms don't generally allow downloads without permission, so this runs one
-video at a time, after the user has said they may use it. When a site refuses, it
-stops; it doesn't sign in, use cookies or try to look like something else.
+video at a time, and a copy is kept only after the user has said they may. When a
+site refuses, it stops; it doesn't sign in, use cookies or try to look like something else.
 """
 from __future__ import annotations
 

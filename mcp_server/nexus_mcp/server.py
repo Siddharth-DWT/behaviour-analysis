@@ -72,11 +72,11 @@ FINISHED = {"completed", "partial"}
 
 mcp = build_server(INSTRUCTIONS.replace(
     "{save_video}",
-    " If the user also wants the video itself from a link, turn on save_video." if VIDEO_SITES else "",
+    " If the user also wants the video itself from a link, ask whether it is theirs or they have permission to "
+    "download it, then turn on save_video." if VIDEO_SITES else "",
 ).replace(
     "{video_sites}",
-    f"For a public {labels(VIDEO_SITES)} link use analyze_video_link, after asking whether the video is theirs or they "
-    "have permission to use it." if VIDEO_SITES else "Links to video sites such as YouTube can't be used.",
+    f"For a public {labels(VIDEO_SITES)} link use analyze_video_link." if VIDEO_SITES else "Links to video sites such as YouTube can't be used.",
 ))
 
 # A hosted server can't see the user's files, and must never open a path on its own disk for them.
@@ -210,13 +210,17 @@ async def analyze_recording(
 
 VideoLink = Annotated[str, Field(description=f"Link to one public video on {labels(VIDEO_SITES) or 'a video site'}")]
 PermissionGiven = Annotated[bool, Field(
-    description="True only if the user has said, in this chat, that the video is theirs or that its owner allowed "
-                "this. Ask them; never assume it, and a video being public is not permission")]
+    description="Only needed to keep a copy of the video or its sound, not for a transcript or analysis. True only if "
+                "the user has said, in this chat, that the video is theirs or that its owner allowed this; being "
+                "public is not permission")]
 
 
-def _need_permission(given: bool) -> None:
-    if not given:
-        raise NexusError("Ask the user whether the video is theirs or its owner has given permission, then try again.")
+def _need_permission_to_keep(keeping: bool, given: bool) -> None:
+    if keeping and not given:
+        raise NexusError(
+            "Keeping a copy needs permission. Ask the user whether the video is theirs or its owner allowed it, then "
+            "try again. The transcript and audio analysis don't need this."
+        )
 
 
 def _need_site(url: str) -> None:
@@ -227,10 +231,10 @@ def _need_site(url: str) -> None:
 async def analyze_video_link(
     ctx: Context,
     url: VideoLink,
-    user_confirmed_permission: PermissionGiven,
     audio_analysis: AudioAnalysis,
     save_video: Annotated[bool, Field(
         description="Does the user want the full video saved in their Downloads folder?")] = False,
+    user_confirmed_permission: PermissionGiven = False,
     title: Annotated[str, Field(description="Name for the recording; defaults to the video's title")] = "",
     meeting_type: Meeting = "internal",
     num_speakers: Speakers = None,
@@ -241,7 +245,7 @@ async def analyze_video_link(
     Fetch a public YouTube, Facebook, Instagram or X video through this computer and start processing it in NEXUS.
     Always makes a transcript. Downloads only the audio unless save_video is on.
     """
-    _need_permission(user_confirmed_permission)
+    _need_permission_to_keep(save_video, user_confirmed_permission)
     _need_site(url)
     saved = None
     with tempfile.TemporaryDirectory(prefix="nexus-mcp-video-") as folder:
@@ -266,10 +270,10 @@ async def analyze_video_link(
 
 async def analyze_video_link_hosted(
     url: VideoLink,
-    user_confirmed_permission: PermissionGiven,
     audio_analysis: AudioAnalysis,
     save_video: Annotated[bool, Field(
         description="Does the user want the video file too? Fetches the full video, for get_download_link")] = False,
+    user_confirmed_permission: PermissionGiven = False,
     title: Annotated[str, Field(description="Name for the recording; defaults to the video's title")] = "",
     meeting_type: Meeting = "internal",
     num_speakers: Speakers = None,
@@ -281,10 +285,11 @@ async def analyze_video_link_hosted(
     Have NEXUS fetch a public YouTube, Facebook, Instagram or X video and process it. Always makes a transcript.
     Fetches only the audio unless save_video is on. Returns a session_id without waiting.
     """
-    _need_permission(user_confirmed_permission)
+    _need_permission_to_keep(save_video or keep_recording, user_confirmed_permission)
     _need_site(url)
     started = await client().submit_link(
-        url.strip(), title=title, meeting_type=meeting_type, rights_confirmed=True, save_video=save_video,
+        url.strip(), title=title, meeting_type=meeting_type, save_video=save_video,
+        rights_confirmed=user_confirmed_permission,
         config=_config(audio_analysis, num_speakers, language, keep_recording, key_terms),
     )
     return {

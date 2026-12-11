@@ -194,11 +194,17 @@ def test_the_backend_and_the_claude_tool_read_links_the_same_way():
     assert copy.read_text("utf-8") == Path(video_links.__file__).read_text("utf-8")
 
 
-def test_nothing_happens_without_confirmation(world):
+@pytest.mark.parametrize("keep", [{"save_video": True}, {"retain_media": True}])
+def test_keeping_a_copy_needs_confirmation(world, keep):
     with pytest.raises(HTTPException) as e:
-        world.submit(rights=False)
+        world.submit(rights=False, analysis=TRANSCRIPT, **keep)
     assert e.value.status_code == 400 and "permission" in e.value.detail
     assert world.calls() == [] and world.created == []
+
+
+def test_a_transcript_needs_none_and_leaves_no_copy(world):
+    world.submit(rights=False, analysis=TRANSCRIPT)
+    assert world.tasks[0]["retain_media"] is False and world.tasks[0]["file_path"].endswith(".m4a")
 
 
 @pytest.mark.parametrize("info, reason", [

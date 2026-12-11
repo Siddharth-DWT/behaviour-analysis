@@ -125,23 +125,25 @@ async def create_session_from_url(
     Like create_session_and_dispatch for a recording behind a link. The link is
     checked here, so a bad one is refused at once; the download itself runs as
     the first step of the background job. Links to video sites (YouTube, Facebook,
-    Instagram, X) need rights_confirmed; save_video fetches and keeps the whole
-    video even when only its sound is analysed.
+    Instagram, X) need rights_confirmed when a copy is kept (save_video or
+    retain_media); save_video fetches and keeps the whole video even when only
+    its sound is analysed.
     """
     analysis_config = config_dict.get("analysis") or {}
     file_stem = UPLOAD_DIR / str(_uuid_module.uuid4())
     try:
         if site := video_sites.site_for(url):
-            if not rights_confirmed:
+            if (save_video or retain_media) and not rights_confirmed:
                 raise media_fetch.MediaFetchError(
-                    f"Confirm that this {site.label} video is yours, or that you have permission to use it.")
+                    f"To keep a copy, confirm that this {site.label} video is yours or that you have permission to.")
             video = await video_sites.probe(site, url)
             # Only what the request needs: the picture is ten times the size of the sound.
             wants_video = save_video or AnalysisScope.from_config(analysis_config, has_video=True).video
             suffix, name = (".mp4" if wants_video else ".m4a"), video.title
             file_path = file_stem.with_suffix(suffix)
             fetch = functools.partial(video_sites.download, video, file_path, video=wants_video)
-            logger.info("%s: user %s confirmed they may use it", video.url, current_user["id"])
+            logger.info("%s: fetched for user %s, kept=%s, permission confirmed=%s",
+                        video.url, current_user["id"], save_video or retain_media, rights_confirmed)
         else:
             media = await asyncio.wait_for(media_fetch.probe(url, ALLOWED_SUFFIXES), PROBE_SECONDS)
             suffix, name = media.suffix, Path(media.filename).stem

@@ -246,7 +246,7 @@ def test_video_links_are_on_unless_switched_off():
     assert "public Facebook and X link" in instructions
     schema, instructions = _in_hosted_mode(LIST, VIDEO_SITES="")
     assert "public YouTube, Facebook, Instagram and X link use analyze_video_link" in instructions
-    assert {"url", "user_confirmed_permission", "audio_analysis"} == set(schema["required"])
+    assert {"url", "audio_analysis"} == set(schema["required"])
     assert "get_download_link" in schema["properties"]["save_video"]["description"]
     assert "turn on save_video" in instructions
 
@@ -259,19 +259,20 @@ class Nexus:
     async def submit_link(self, url, **kw):
         sent.append([url, kw]); return {"session_id": "s", "title": "Film"}
 server.client = lambda: Nexus()
-async def go(allowed, url="https://fb.watch/abc/", **more):
-    try: return (await server.analyze_video_link_hosted(url, allowed, False, **more))["session_id"]
+async def go(url="https://fb.watch/abc/", **more):
+    try: return (await server.analyze_video_link_hosted(url, False, **more))["session_id"]
     except server.NexusError as e: return str(e)
-print(json.dumps([asyncio.run(go(False)), len(sent), asyncio.run(go(True)), list(sent), asyncio.run(go(True, "https://x.com/a/status/1")), len(sent),
-                  asyncio.run(go(True, save_video=True)) and sent[-1][1]["save_video"]]))
+tries = [{}, {"url": "https://x.com/a/status/1"}, {"save_video": True}, {"keep_recording": True},
+         {"save_video": True, "user_confirmed_permission": True}]
+print(json.dumps([[asyncio.run(go(**t)) for t in tries], sent]))
 """
 
 
-def test_a_video_link_is_passed_on_only_with_permission_and_if_its_site_is_on():
-    refused, sent_before, session, sent, switched_off, sent_after, saved = _in_hosted_mode(CALL, VIDEO_SITES="facebook")
-    assert "permission" in refused and sent_before == 0 and session == "s"
-    (url, options), = sent
-    assert "Only Facebook links" in switched_off and sent_after == 1
-    assert url == "https://fb.watch/abc/" and options["rights_confirmed"] is True
-    assert options["save_video"] is False and saved is True
-    assert options["config"]["analysis"]["run_video"] is False
+def test_permission_is_asked_only_to_keep_a_copy_and_only_sites_that_are_on_are_used():
+    (plain, off, save, keep, confirmed), sent = _in_hosted_mode(CALL, VIDEO_SITES="facebook")
+    assert plain == confirmed == "s" and "Only Facebook links" in off
+    assert "needs permission" in save and "needs permission" in keep
+    (url, transcript), (_, kept) = sent
+    assert url == "https://fb.watch/abc/" and transcript["config"]["analysis"]["run_video"] is False
+    assert not transcript["save_video"] and not transcript["rights_confirmed"]
+    assert kept["save_video"] and kept["rights_confirmed"]

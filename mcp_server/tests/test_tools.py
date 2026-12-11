@@ -317,7 +317,7 @@ def ytdlp(monkeypatch, tmp_path):
 
 def test_the_audio_is_fetched_and_sent(backend, ytdlp):
     called = ytdlp("(folder / 'My film ₹5.m4a').write_bytes(b'sound only')")
-    result = ok("analyze_video_link", url=YT, user_confirmed_permission=True, audio_analysis=False, key_terms=["ArcOne"])
+    result = ok("analyze_video_link", url=YT, audio_analysis=False, key_terms=["ArcOne"])
     assert backend.uploaded == b"sound only" and backend.job["video_path"] is None
     assert result["title"] == "My film ₹5" == backend.job["title"]
     assert backend.job["run_behavioural"] is False
@@ -331,7 +331,7 @@ def test_the_audio_is_fetched_and_sent(backend, ytdlp):
 
 def test_a_transcript_downloads_only_the_audio(backend, ytdlp):
     called = ytdlp("(folder / 'f.m4a').write_bytes(b'sound')")
-    result = ok("analyze_video_link", url=YT, user_confirmed_permission=True, audio_analysis=True)
+    result = ok("analyze_video_link", url=YT, audio_analysis=True)
     formats = called()[called().index("--format") + 1]
     assert result["downloaded"] == "audio only" and "saved_video" not in result
     assert formats.startswith("ba") and "bv" not in formats
@@ -354,9 +354,9 @@ def test_saving_the_video_keeps_it_and_sends_only_the_sound(backend, ytdlp, monk
     assert backend.job["file_path"].endswith(".m4a") and len(backend.uploaded) < source.stat().st_size
 
 
-def test_a_video_link_needs_the_users_word_first(backend, ytdlp):
+def test_saving_the_video_needs_the_users_word_first(backend, ytdlp):
     ytdlp("raise SystemExit('should not run')")
-    error, message = call("analyze_video_link", url=YT, user_confirmed_permission=False, audio_analysis=False)
+    error, message = call("analyze_video_link", url=YT, audio_analysis=False, save_video=True)
     assert error and "permission" in message and backend.job is None
 
 
@@ -368,7 +368,7 @@ def test_a_video_link_needs_the_users_word_first(backend, ytdlp):
 ])
 def test_a_sites_refusals_are_passed_on(backend, ytdlp, output, expected):
     ytdlp(f"print({output!r}); sys.exit(1)")
-    error, message = call("analyze_video_link", url=YT, user_confirmed_permission=True, audio_analysis=False)
+    error, message = call("analyze_video_link", url=YT, audio_analysis=False)
     assert error and expected in message and "--cookies" not in message and backend.job is None
 
 
@@ -381,7 +381,7 @@ def test_a_sites_refusals_are_passed_on(backend, ytdlp, output, expected):
     ("file:///c:/x", "supported video site"), ("https://youtube.com.evil.io/watch?v=abcdefghijk", "supported video site")])
 def test_only_single_videos_on_known_sites(backend, ytdlp, url, expected):
     ytdlp("raise SystemExit('should not run')")
-    error, message = call("analyze_video_link", url=url, user_confirmed_permission=True, audio_analysis=False)
+    error, message = call("analyze_video_link", url=url, audio_analysis=False)
     assert error and expected in message and backend.job is None
 
 
@@ -405,7 +405,7 @@ def test_a_fresh_winget_install_is_found_without_restarting(monkeypatch, tmp_pat
     ("https://twitter.com/someone/status/123?s=20", "twitter", "https://x.com/i/status/123")])
 def test_each_site_gets_its_own_reader_and_the_plain_address(backend, ytdlp, url, site, address):
     called = ytdlp("(folder / 'f.m4a').write_bytes(b'sound')")
-    ok("analyze_video_link", url=url, user_confirmed_permission=True, audio_analysis=False)
+    ok("analyze_video_link", url=url, audio_analysis=False)
     assert called()[-1] == address and called()[called().index("--use-extractors") + 1].startswith(site)
 
 

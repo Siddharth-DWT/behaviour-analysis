@@ -130,8 +130,9 @@ VIDEO_SITES=youtube,facebook,instagram,x   # the sites that are allowed; leave o
 YTDLP_VERSION=2026.12.6                    # the download program's version
 ```
 
-- **Only for videos people may use.** These sites' terms don't generally allow downloads without permission. Claude asks
-  each time whether the video is theirs or the owner has agreed, and NEXUS logs who confirmed which video.
+- **Permission.** These sites' terms don't generally allow downloads without permission. For a transcript or audio analysis
+  Claude doesn't ask, and the file is deleted afterwards. To keep a copy of the video or its sound, the person has to say
+  that it's theirs or that the owner agreed. NEXUS logs who fetched which video.
 - **Only the audio is fetched**, unless someone asks for the video too. Then NEXUS fetches the full video (up to 1080p and
   2 GB) and Claude gives them a private download link that works for 24 hours. The file is deleted after
   `RECORDING_RETENTION_DAYS` (3 unless you change it). One download runs at a time, up to 3 hours long. A video over 2 GB
