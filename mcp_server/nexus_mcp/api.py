@@ -108,12 +108,14 @@ class NexusClient:
 
     async def submit_link(
         self, url: str, *, title: str, meeting_type: str, config: dict, rights_confirmed: bool = False,
+        save_video: bool = False,
     ) -> dict:
         """Have NEXUS download the recording itself. Returns the new session."""
         return await self._request("POST", "/v1/analyze-url", repeatable=False, json={
             "url": url, "title": title, "meeting_type": meeting_type,
             "config": config, "retain_media": config.get("retain_media", False),
             **({"rights_confirmed": True} if rights_confirmed else {}),
+            **({"save_video": True} if save_video else {}),
         })
 
     async def create_upload_link(self, *, title: str, meeting_type: str, config: dict) -> dict:
@@ -124,6 +126,9 @@ class NexusClient:
 
     async def upload_link(self, link_id: str) -> dict:
         return await self._request("GET", f"/v1/upload-links/{link_id}")
+
+    async def create_download_link(self, session_id: str) -> dict:
+        return await self._request("POST", f"/v1/sessions/{session_id}/download-link")
 
     # ── read ─────────────────────────────────────────────────────────────────
 

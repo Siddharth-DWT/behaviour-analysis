@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import time
 import uuid as _uuid_module
 from pathlib import Path
@@ -69,8 +70,6 @@ class ChunkedUploadInitRequest(BaseModel):
 
 def _purge_expired_uploads(now: Optional[float] = None) -> None:
     """Drop abandoned upload sessions (and their chunk dirs) older than UPLOAD_EXPIRY_HOURS."""
-    import shutil
-
     cutoff = (now or time.time()) - UPLOAD_EXPIRY_HOURS * 3600
     for uid in [u for u, s in _upload_sessions.items() if s["created_at"] < cutoff]:
         _upload_sessions.pop(uid, None)
@@ -182,6 +181,17 @@ async def upload_chunk(
     }
 
 
+def _join_chunks(chunk_dir: Path, total: int, target: Path) -> int:
+    """Put the pieces together, dropping each once copied so the disk never holds the file twice."""
+    with target.open("wb") as out:
+        for i in range(total):
+            piece = chunk_dir / f"chunk_{i:06d}"
+            with piece.open("rb") as cf:
+                shutil.copyfileobj(cf, out, 1024 * 1024)
+            piece.unlink()
+    return target.stat().st_size
+
+
 # ── POST /uploads/{id}/complete ───────────────────────────────────────────────
 
 @router.post("/{upload_id}/complete")
@@ -193,8 +203,6 @@ async def complete_chunked_upload(
     pipeline=Depends(get_pipeline),
 ):
     """Step 3 of 3 — verify all chunks, assemble, create DB session, launch pipeline."""
-    import shutil
-
     session = _upload_sessions.get(upload_id)
     if not session:
         raise HTTPException(404, "Upload session not found or expired")
@@ -212,13 +220,12 @@ async def complete_chunked_upload(
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     chunk_dir  = CHUNK_UPLOAD_DIR / upload_id
 
+    # Taken out first: a repeated request must not start a second join.
+    _upload_sessions.pop(upload_id, None)
     try:
-        with open(final_path, "wb") as out:
-            for i in range(session["total_chunks"]):
-                with open(chunk_dir / f"chunk_{i:06d}", "rb") as cf:
-                    while block := cf.read(1024 * 1024):
-                        out.write(block)
-        assembled_size = final_path.stat().st_size
+        # In a thread: 2 GB takes a while, and everyone else's requests and
+        # downloads would stand still until it was done.
+        assembled_size = await asyncio.to_thread(_join_chunks, chunk_dir, session["total_chunks"], final_path)
         logger.info(
             "[upload:%s] assembled %d chunks → %s (%.1f MB)",
             upload_id, session["total_chunks"], file_name, assembled_size / 1024 / 1024,
@@ -234,7 +241,6 @@ async def complete_chunked_upload(
             )
     finally:
         shutil.rmtree(chunk_dir, ignore_errors=True)
-        _upload_sessions.pop(upload_id, None)
 
     config_dict          = _parse_config(session.get("config"))
     analysis_config      = config_dict.get("analysis") or {}

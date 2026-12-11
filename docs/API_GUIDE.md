@@ -103,7 +103,7 @@ Response (returns immediately — analysis runs in the background):
 
 | Field | Required | Default | Description |
 |-------|----------|---------|-------------|
-| `file` | ✅ | — | The media file (see formats below). Max **300 MB**. |
+| `file` | ✅ | — | The media file (see formats below). Max **300 MB**, or 100 MB when NEXUS is behind Cloudflare (Free and Pro plans), which refuses larger requests with its own `413`. For bigger files use a link (`/v1/analyze-url`). |
 | `meeting_type` | — | `sales_call` | Analysis profile: `sales_call`, `interview`, `general`, `interrogation_video`, … It also **caps how many faces video analysis tracks**: `sales_call` = 3, `interview` / `podcast` / `debate` = 4, `internal` / `client_meeting` / `meeting` = 10. Faces beyond the cap (smallest first) get no visual signals — pick a profile whose cap covers everyone on screen. |
 | `title` | — | filename | Human label for the session. |
 | `callback_url` | — | — | One-off webhook URL for **this** run (see §6). Must be public HTTPS. |
@@ -139,16 +139,22 @@ Pass as a JSON **string** in the `config` form field:
 
   The submit response and `GET /v1/sessions/{id}` include an `analysis` object saying which channels run.
 - `analysis.run_behavioural` — older master switch; `false` means transcript only whatever the two above say.
+  When `false` **and** you haven't set `transcription.model_preference` yourself, the transcription
+  backend defaults to **Parakeet** instead of the normal AssemblyAI-first cascade — faster/cheaper
+  for pure transcription. Set `transcription.model_preference` explicitly to override this.
+- `num_speakers` — hint for diarization when you know the count.
 
 **Recordings behind a link:** `POST /v1/analyze-url` takes JSON `{url, title, meeting_type, config, retain_media}` with the
 same `config` object. The link must be https and open to anyone who has it: a direct download, Google Drive or Dropbox,
 up to 2 GB. A bad link returns `400` with the reason. Public YouTube, Facebook,
 Instagram and X videos work too (unless the server's `VIDEO_SITES` setting leaves the site out) and need
 `"rights_confirmed": true`: the caller confirms the video is theirs or that they may use it.
-  When `false` **and** you haven't set `transcription.model_preference` yourself, the transcription
-  backend defaults to **Parakeet** instead of the normal AssemblyAI-first cascade — faster/cheaper
-  for pure transcription. Set `transcription.model_preference` explicitly to override this.
-- `num_speakers` — hint for diarization when you know the count.
+Only the sound is fetched from a video site unless video analysis is on. Add `"save_video": true` to get the whole video and
+keep the file for `RECORDING_RETENTION_DAYS`.
+
+**Downloading a kept file:** `POST /v1/sessions/{id}/download-link` returns `{path, file_type, size_bytes, expires_at}`. Put
+your NEXUS address in front of `path`: whoever has that link can download the file for 24 hours, without signing in. `410`
+means the file wasn't kept or has been deleted. An interrupted download can continue (`Range` requests).
 
 ---
 

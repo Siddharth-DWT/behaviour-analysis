@@ -138,6 +138,7 @@ def create_app() -> FastAPI:
     from api.chat import router as chat_router
     from api.v1 import router as v1_router
     from api.upload_links import owner_router as links_router, public_router as link_page_router
+    from api.download_links import owner_router as downloads_router, public_router as download_router
 
     app.include_router(auth_router,     prefix="/auth")
     app.include_router(sessions_router)
@@ -148,6 +149,8 @@ def create_app() -> FastAPI:
     app.include_router(v1_router,       prefix="/v1")
     app.include_router(links_router,    prefix="/v1")
     app.include_router(link_page_router, prefix="/u")
+    app.include_router(downloads_router, prefix="/v1")
+    app.include_router(download_router, prefix="/d")
 
     # ── Health check ─────────────────────────────────────────────────────────
     @app.get("/health", tags=["health"])

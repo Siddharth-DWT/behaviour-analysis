@@ -4,6 +4,8 @@ nothing else.
 """
 import asyncio
 import json
+import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -35,6 +37,9 @@ class FakeRedis:
 
     async def delete(self, key):
         self.data.pop(key, None)
+
+    async def expire(self, key, seconds):
+        self.ttl[key] = seconds
 
 
 class Browser:
@@ -136,6 +141,56 @@ def test_the_page_can_send_it_in_pieces(world, monkeypatch):
                                files={"chunk": ("piece", piece)}).status_code == 200
     assert world.http.post(f"{link['path']}/finish/{job['upload_id']}").status_code == 200
     assert world.jobs[0]["bytes"] == data and world.jobs[0]["title"] == "a"
+
+
+def _send_pieces(world, link, data=b"0123456789", size=4):
+    job = world.http.post(f"{link['path']}/start",
+                          json={"filename": "a.mp3", "file_size": len(data), "chunk_size": size}).json()
+    for i in range(job["total_chunks"]):
+        piece = data[i * job["chunk_size"]:(i + 1) * job["chunk_size"]]
+        assert world.http.post(f"{link['path']}/piece/{job['upload_id']}", data={"chunk_number": i},
+                               files={"chunk": ("piece", piece)}).status_code == 200
+    return job
+
+
+def test_a_slow_upload_keeps_its_link_alive_but_not_for_ever(world):
+    link = _link(world)
+    (key,) = world.redis.data
+    world.redis.ttl[key] = 5                                                    # nearly expired when a piece arrives
+    _send_pieces(world, link)
+    assert world.redis.ttl[key] == links.LINK_MINUTES * 60
+    record = json.loads(world.redis.data[key])
+    for hours_ago, expected in ((links.UPLOAD_HOURS - 0.25, 15 * 60), (links.UPLOAD_HOURS + 1, 5)):
+        made = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+        world.redis.ttl[key] = 5
+        asyncio.run(links.LinkStore(world.redis).keep_alive(
+            link["id"], {**record, "expires_at": (made + timedelta(minutes=links.LINK_MINUTES)).isoformat()}))
+        assert abs(world.redis.ttl[key] - expected) <= 2
+
+
+def test_joining_a_big_file_does_not_hold_up_everyone_else(world, monkeypatch, tmp_path):
+    link = _link(world)
+    job = _send_pieces(world, link)
+    real, during = uploads._join_chunks, []
+
+    def slow(*args):
+        time.sleep(0.4)
+        return real(*args)
+    monkeypatch.setattr(uploads, "_join_chunks", slow)
+
+    async def both():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=world.http._app), base_url="http://nexus") as http:
+            finishing = asyncio.create_task(http.post(f"{link['path']}/finish/{job['upload_id']}"))
+            await asyncio.sleep(0.05)
+            started = time.monotonic()
+            during.append((await http.get(f"{link['path']}/info")).status_code)
+            during.append((await http.post(f"{link['path']}/finish/{job['upload_id']}")).status_code)
+            return time.monotonic() - started, (await finishing).status_code
+    waited, finished = asyncio.run(both())
+    assert waited < 0.3 and during == [200, 410] and finished == 200             # what the page relies on
+    assert len(world.jobs) == 1 and world.jobs[0]["bytes"] == b"0123456789"
+    assert list((tmp_path / "chunks").iterdir()) == []
+    assert world.http.get(f"{link['path']}/info").status_code == 410
 
 
 def test_it_works_once(world):

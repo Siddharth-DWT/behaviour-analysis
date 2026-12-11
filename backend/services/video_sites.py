@@ -36,8 +36,10 @@ _one_at_a_time = asyncio.Semaphore(1)
 
 # The formats are forced so the saved file always matches its name.
 _AUDIO = ["--format", "ba[ext=m4a]/ba/b", "--extract-audio", "--audio-format", "m4a"]
-_VIDEO = ["--format", "bv*+ba/b", "--format-sort", "res:1080,vcodec:h264,acodec:aac",
-          "--merge-output-format", "mp4", "--remux-video", "mp4"]
+_VIDEO = ["--format", "bv*+ba/b", "--merge-output-format", "mp4", "--remux-video", "mp4"]
+_HEIGHTS = (1080, 480)          # the second is for videos too big at the first
+FIND_SECONDS = 25               # the person is waiting, and Cloudflare gives up after about 2 minutes
+_FREE_GB = {True: 6, False: 1}  # left on the disk before fetching a video / only its sound
 
 
 def enabled_sites() -> frozenset[str]:
@@ -100,6 +102,8 @@ def _reason(site: Site, output: str) -> str:
 async def _run(site: Site, arguments: list[str], seconds: int) -> str:
     process = await asyncio.create_subprocess_exec(
         *_command(), "--ignore-config", "--no-playlist", "--playlist-items", "1", "--no-progress",
+        # Kept files are deleted by age, so never give one the date the video was posted.
+        "--no-mtime",
         "--use-extractors", site.extractors, *arguments,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
@@ -127,7 +131,10 @@ class SiteVideo:
 
 async def probe(site: Site, url: str) -> SiteVideo:
     """Check the video before accepting the job: it exists, isn't live and isn't too long."""
-    link = await find_video(site, url)
+    try:
+        link = await asyncio.wait_for(find_video(site, url), FIND_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise MediaFetchError(f"{site.label} took too long to answer.") from exc
     text = await _run(site, ["--skip-download", "--print", "NEXUS\t%(duration)s\t%(live_status)s\t%(title)s", "--", link],
                       PROBE_SECONDS)
     line = next((line for line in text.splitlines() if line.startswith("NEXUS\t")), "")
@@ -143,10 +150,16 @@ async def download(found: SiteVideo, target: Path, *, video: bool) -> None:
     """Save the video (.mp4) or its audio (.m4a) as `target`; nothing is left behind on failure."""
     async with _one_at_a_time:
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=target.parent, prefix="yt-") as folder:
-            await _run(found.site, [*(_VIDEO if video else _AUDIO), "--max-filesize", str(MAX_BYTES),
-                        "--paths", folder, "--output", "media.%(ext)s", "--", found.url], DOWNLOAD_SECONDS)
-            result = Path(folder) / f"media{target.suffix}"
-            if not result.is_file() or result.stat().st_size == 0:
-                raise MediaFetchError("The video couldn't be downloaded, or is larger than 2 GB.")
-            result.replace(target)
+        if shutil.disk_usage(target.parent).free < _FREE_GB[video] * 1024 ** 3:
+            logger.error("Not fetching %s: the disk is nearly full", found.url)
+            raise MediaFetchError("The NEXUS server is nearly out of disk space. Ask whoever runs it to free some.")
+        choices = [[*_VIDEO, "--format-sort", f"res:{h},vcodec:h264,acodec:aac"] for h in _HEIGHTS] if video else [_AUDIO]
+        for wanted in choices:
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix="yt-") as folder:
+                await _run(found.site, [*wanted, "--max-filesize", str(MAX_BYTES), "--paths", folder,
+                                        "--output", "media.%(ext)s", "--", found.url], DOWNLOAD_SECONDS)
+                result = Path(folder) / f"media{target.suffix}"
+                if result.is_file() and 0 < result.stat().st_size <= MAX_BYTES:
+                    result.replace(target)
+                    return
+        raise MediaFetchError("The video couldn't be downloaded, or is larger than 2 GB.")

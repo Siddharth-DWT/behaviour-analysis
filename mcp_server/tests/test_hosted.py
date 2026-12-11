@@ -247,7 +247,8 @@ def test_video_links_are_on_unless_switched_off():
     schema, instructions = _in_hosted_mode(LIST, VIDEO_SITES="")
     assert "public YouTube, Facebook, Instagram and X link use analyze_video_link" in instructions
     assert {"url", "user_confirmed_permission", "audio_analysis"} == set(schema["required"])
-    assert "save_video" not in schema["properties"]                         # there is no Downloads folder there
+    assert "get_download_link" in schema["properties"]["save_video"]["description"]
+    assert "turn on save_video" in instructions
 
 
 CALL = """
@@ -258,17 +259,19 @@ class Nexus:
     async def submit_link(self, url, **kw):
         sent.append([url, kw]); return {"session_id": "s", "title": "Film"}
 server.client = lambda: Nexus()
-async def go(allowed, url="https://fb.watch/abc/"):
-    try: return (await server.analyze_video_link_hosted(url, allowed, False))["session_id"]
+async def go(allowed, url="https://fb.watch/abc/", **more):
+    try: return (await server.analyze_video_link_hosted(url, allowed, False, **more))["session_id"]
     except server.NexusError as e: return str(e)
-print(json.dumps([asyncio.run(go(False)), len(sent), asyncio.run(go(True)), sent, asyncio.run(go(True, "https://x.com/a/status/1")), len(sent)]))
+print(json.dumps([asyncio.run(go(False)), len(sent), asyncio.run(go(True)), list(sent), asyncio.run(go(True, "https://x.com/a/status/1")), len(sent),
+                  asyncio.run(go(True, save_video=True)) and sent[-1][1]["save_video"]]))
 """
 
 
 def test_a_video_link_is_passed_on_only_with_permission_and_if_its_site_is_on():
-    refused, sent_before, session, sent, switched_off, sent_after = _in_hosted_mode(CALL, VIDEO_SITES="facebook")
+    refused, sent_before, session, sent, switched_off, sent_after, saved = _in_hosted_mode(CALL, VIDEO_SITES="facebook")
     assert "permission" in refused and sent_before == 0 and session == "s"
     (url, options), = sent
     assert "Only Facebook links" in switched_off and sent_after == 1
     assert url == "https://fb.watch/abc/" and options["rights_confirmed"] is True
+    assert options["save_video"] is False and saved is True
     assert options["config"]["analysis"]["run_video"] is False

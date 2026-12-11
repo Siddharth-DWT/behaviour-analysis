@@ -132,7 +132,10 @@ YTDLP_VERSION=2026.12.6                    # the download program's version
 
 - **Only for videos people may use.** These sites' terms don't generally allow downloads without permission. Claude asks
   each time whether the video is theirs or the owner has agreed, and NEXUS logs who confirmed which video.
-- **Only the audio is fetched.** One download runs at a time, up to 3 hours long.
+- **Only the audio is fetched**, unless someone asks for the video too. Then NEXUS fetches the full video (up to 1080p and
+  2 GB) and Claude gives them a private download link that works for 24 hours. The file is deleted after
+  `RECORDING_RETENTION_DAYS` (3 unless you change it). One download runs at a time, up to 3 hours long. A video over 2 GB
+  is fetched in a smaller size, and none is fetched when the disk has less than 6 GB free.
 - **Only public videos.** Anything that needs a login, or that a site refuses, isn't fetched. NEXUS doesn't sign in or
   try to get around a check. Sites refuse servers more often than home computers, so some links that play in a browser
   won't work; people can upload the file instead.
@@ -140,6 +143,15 @@ YTDLP_VERSION=2026.12.6                    # the download program's version
   [PyPI](https://pypi.org/project/yt-dlp/) and deploy.
 
 After the first deploy with this, people reconnect the connector in Claude to see the new tool.
+
+## Big files and Cloudflare
+
+- **Uploads:** Cloudflare refuses a request over 100 MB (Free and Pro plans), so the upload page sends files in 20 MB
+  pieces, up to 2 GB. An upload that has started keeps its link alive for up to 6 hours.
+- **Downloads:** Cloudflare doesn't limit the size, and an interrupted download can continue where it stopped.
+- **Cloudflare's terms** for Free, Pro and Business plans say video and other large files should go through one of its paid
+  services, and that it may limit sites that don't. A few videos for your team is a small amount, but for regular use
+  put them in storage meant for it, such as Cloudflare R2.
 
 ## If something is wrong
 

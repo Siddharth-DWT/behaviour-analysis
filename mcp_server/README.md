@@ -68,8 +68,8 @@ claude.ai in the browser can't run programs on your computer. For that, use the 
 - **Links:** you can give an https link instead of a file: a direct download, or a Google Drive or Dropbox file that
   anyone with the link can open.
 - **YouTube, Facebook, Instagram and X links** to public videos work, for videos that are yours or that you have
-  permission to use; Claude asks first. Only the audio is downloaded, unless (on your own computer) you
-  ask to save the video in your Downloads folder. If a site refuses, or wants a login, it stops; use the file.
+  permission to use; Claude asks first. Only the audio is downloaded, unless you ask for the video too:
+  the hosted version then gives you a private download link, and on your own computer it's saved in your Downloads folder. If a site refuses, or wants a login, it stops; use the file.
   On your own computer this needs two free programs: `winget install --source winget --id yt-dlp.yt-dlp` and
   `winget install --source winget --id DenoLand.Deno` (Mac: `brew install yt-dlp deno`). The hosted version has them.
 - **Privacy:** the recording is deleted from the server after the analysis unless you ask to keep it. The transcript

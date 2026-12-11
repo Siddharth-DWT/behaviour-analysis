@@ -4,6 +4,7 @@ Shared media-submission logic for POST /sessions (dashboard) and POST /v1/analyz
 (programmatic API). Keeping this in one place guarantees both paths never diverge
 on allowed suffixes, size cap, audio/video detection, or pipeline arguments.
 """
+import asyncio
 import functools
 import json
 import logging
@@ -28,6 +29,7 @@ PERMANENT_AUDIO_DIR = UPLOAD_DIR / "permanent"
 ALLOWED_SUFFIXES = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".webm", ".mp4"}
 VIDEO_SUFFIXES = {".mp4", ".webm"}
 MAX_FILE_SIZE = 300 * 1024 * 1024
+PROBE_SECONDS = 60      # a link is checked while the person waits; Cloudflare gives up after about 2 minutes
 
 
 def resolve_scope(analysis_config: dict, suffix: str) -> AnalysisScope:
@@ -117,12 +119,14 @@ async def create_session_and_dispatch(
 async def create_session_from_url(
     *, url: str, title: str, meeting_type: str, config_dict: dict, current_user: dict,
     pipeline, pool, background_tasks, retain_media: bool = False, rights_confirmed: bool = False,
+    save_video: bool = False,
 ) -> dict:
     """
     Like create_session_and_dispatch for a recording behind a link. The link is
     checked here, so a bad one is refused at once; the download itself runs as
     the first step of the background job. Links to video sites (YouTube, Facebook,
-    Instagram, X) need rights_confirmed.
+    Instagram, X) need rights_confirmed; save_video fetches and keeps the whole
+    video even when only its sound is analysed.
     """
     analysis_config = config_dict.get("analysis") or {}
     file_stem = UPLOAD_DIR / str(_uuid_module.uuid4())
@@ -133,24 +137,26 @@ async def create_session_from_url(
                     f"Confirm that this {site.label} video is yours, or that you have permission to use it.")
             video = await video_sites.probe(site, url)
             # Only what the request needs: the picture is ten times the size of the sound.
-            wants_video = AnalysisScope.from_config(analysis_config, has_video=True).video
+            wants_video = save_video or AnalysisScope.from_config(analysis_config, has_video=True).video
             suffix, name = (".mp4" if wants_video else ".m4a"), video.title
             file_path = file_stem.with_suffix(suffix)
             fetch = functools.partial(video_sites.download, video, file_path, video=wants_video)
             logger.info("%s: user %s confirmed they may use it", video.url, current_user["id"])
         else:
-            media = await media_fetch.probe(url, ALLOWED_SUFFIXES)
+            media = await asyncio.wait_for(media_fetch.probe(url, ALLOWED_SUFFIXES), PROBE_SECONDS)
             suffix, name = media.suffix, Path(media.filename).stem
             file_path = file_stem.with_suffix(suffix)
             fetch = functools.partial(media_fetch.download, media.url, file_path)
     except media_fetch.MediaFetchError as exc:
         raise HTTPException(400, str(exc))
+    except asyncio.TimeoutError:
+        raise HTTPException(400, "The link took too long to answer. Try again later, or upload the file.")
     scope = resolve_scope(analysis_config, suffix)
     return await _launch(
         file_path=file_path, suffix=suffix, scope=scope, title=title or name,
         meeting_type=meeting_type, config_dict=config_dict, current_user=current_user, pipeline=pipeline,
-        pool=pool, background_tasks=background_tasks, retain_media=retain_media,
-        fetch=fetch,
+        pool=pool, background_tasks=background_tasks,
+        retain_media=retain_media or save_video, fetch=fetch,
     )
 
 

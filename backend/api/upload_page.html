@@ -69,7 +69,7 @@
     let detail = "";
     try { detail = (await reply.json()).detail; } catch {}
     throw Object.assign(new Error(typeof detail === "string" && detail ? detail : "Something went wrong. Try again."),
-                        { retry: reply.status >= 500 || reply.status === 429 });
+                        { status: reply.status, retry: reply.status >= 500 || reply.status === 429 });
   }
 
   async function patiently(action) {
@@ -77,6 +77,22 @@
       try { return await action(); }
       catch (error) { if (!error.retry || attempt === 4) throw error; await wait(1500 * attempt); }
     }
+  }
+
+  // The reply can get lost while the server puts a big file together. Asking again is safe, because a
+  // link starts one analysis only; 410 then means the first request got through or is still being handled.
+  async function finish(upload) {
+    for (let attempt = 1, lost = false; attempt <= 40; attempt++) {
+      try { return await call(`/finish/${upload}`, { method: "POST" }); }
+      catch (error) {
+        if (lost && error.status === 410) {
+          try { await call("/info"); } catch (used) { if (used.status === 410) return; }
+        } else if (!error.retry) throw error;
+        lost = true;
+        await wait(4000);
+      }
+    }
+    throw new Error("The file was sent, but NEXUS didn't confirm it. Ask Claude to check before sending it again.");
   }
 
   function problemWith(file) {
@@ -111,8 +127,8 @@
         });
         $("bar").value = Math.round((i + 1) / job.total_chunks * 100);
       }
-      // Not repeated after a lost reply: the analysis may already have started.
-      await call(`/finish/${job.upload_id}`, { method: "POST" });
+      say("Finishing. This can take a minute for a big file.");
+      await finish(job.upload_id);
       $("bar").hidden = true;
       say("Received. Go back to Claude and say it's uploaded. You can close this page.", "good");
     } catch (error) {

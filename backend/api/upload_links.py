@@ -9,7 +9,8 @@ can't pass on a file attached to a chat and would otherwise need a public link.
 
 The token in the link is the permission: 256 random bits, 30 minutes, one
 recording, always into the account of the person who asked for it. It can only
-add a recording; it reads nothing. Only its hash is stored.
+add a recording; it reads nothing. Only its hash is stored. An upload that has
+started keeps its link alive, so a big file on a slow connection can finish.
 """
 from __future__ import annotations
 
@@ -34,7 +35,8 @@ from shared.models.analysis_scope import AnalysisScope
 
 logger = logging.getLogger("nexus.backend.upload_links")
 
-LINK_MINUTES = 30
+LINK_MINUTES = 30                # to start the upload, and between two pieces of it
+UPLOAD_HOURS = 6                 # for the whole upload
 PAGE = Path(__file__).with_name("upload_page.html")
 
 owner_router = APIRouter(tags=["upload links"])     # mounted under /v1
@@ -71,6 +73,13 @@ class LinkStore:
     async def get(self, link_id: str) -> Optional[dict]:
         raw = await self._redis.get(self._key(link_id))
         return json.loads(raw) if raw else None
+
+    async def keep_alive(self, link_id: str, record: dict) -> None:
+        """Another LINK_MINUTES for an upload that is still going, within UPLOAD_HOURS."""
+        made = datetime.fromisoformat(record["expires_at"]) - timedelta(minutes=LINK_MINUTES)
+        left = (made + timedelta(hours=UPLOAD_HOURS) - datetime.now(timezone.utc)).total_seconds()
+        if left > 0:
+            await self._redis.expire(self._key(link_id), int(min(left, LINK_MINUTES * 60)) or 1)
 
     async def claim(self, link_id: str) -> bool:
         """True for the one caller allowed to start the analysis."""
@@ -187,8 +196,9 @@ class StartIn(BaseModel):
 
 
 @public_router.post("/{token}/start")
-async def start_upload(body: StartIn, link: Link = Depends(open_link)):
+async def start_upload(body: StartIn, link: Link = Depends(open_link), store: LinkStore = Depends(get_store)):
     """The page sends big files in pieces, like the dashboard does."""
+    await store.keep_alive(link.id, link.record)
     return await uploads.init_chunked_upload(
         uploads.ChunkedUploadInitRequest(
             filename=body.filename, file_size=body.file_size, chunk_size=20 * 1024 * 1024,
@@ -202,7 +212,9 @@ async def start_upload(body: StartIn, link: Link = Depends(open_link)):
 @public_router.post("/{token}/piece/{upload_id}")
 async def upload_piece(
     upload_id: str, chunk_number: int = Form(...), chunk: UploadFile = File(...), link: Link = Depends(open_link),
+    store: LinkStore = Depends(get_store),
 ):
+    await store.keep_alive(link.id, link.record)
     return await uploads.upload_chunk(
         upload_id=upload_id, chunk_number=chunk_number, chunk=chunk, current_user=link.user)
 

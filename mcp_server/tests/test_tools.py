@@ -21,6 +21,7 @@ fastapi = pytest.importorskip("fastapi")
 import api.sessions as sessions_api          # noqa: E402
 import api.uploads as uploads_api            # noqa: E402
 import api.upload_links as links_api         # noqa: E402
+import api.download_links as downloads_api   # noqa: E402
 import api._session_launch as launch_api     # noqa: E402
 import api.v1 as v1_api                      # noqa: E402
 import core.database as database             # noqa: E402
@@ -117,10 +118,14 @@ def backend(monkeypatch, tmp_path):
         async def delete(self, key):
             self.data.pop(key, None)
 
+        async def expire(self, key, seconds):
+            pass
+
     async def active_user(user_id):
         return dict(USER)
 
     monkeypatch.setattr(links_api, "active_user", active_user)
+    monkeypatch.setattr(downloads_api, "active_user", active_user)
     monkeypatch.setattr(links_api, "UPLOAD_DIR", tmp_path / "rec")
     monkeypatch.setattr(launch_api, "create_session", create_session)
     monkeypatch.setattr(launch_api, "update_session_status", returning(None))
@@ -153,6 +158,8 @@ def backend(monkeypatch, tmp_path):
     app.include_router(v1_api.router, prefix="/v1")
     app.include_router(links_api.owner_router, prefix="/v1")
     app.include_router(links_api.public_router, prefix="/u")
+    app.include_router(downloads_api.owner_router, prefix="/v1")
+    app.include_router(downloads_api.public_router, prefix="/d")
     b.app = app
     app.dependency_overrides.update({
         get_db_pool: lambda: _Pool(b),
@@ -201,7 +208,7 @@ def test_the_choices_have_no_default_and_video_analysis_is_not_offered():
     schema = tools["analyze_recording"].inputSchema
     assert set(schema["required"]) == {"recording", "transcript", "audio_analysis"}
     assert "ctx" not in schema["properties"]
-    assert len(tools) == 9
+    assert len(tools) == 10
     assert "video_analysis" not in json.dumps([t.model_dump(mode="json") for t in tools.values()])
 
 
@@ -428,6 +435,23 @@ def test_recordings_list_includes_transcript_only_ones(backend):
 def test_unknown_session(backend):
     error, message = call("get_status", session_id="55555555-5555-5555-5555-555555555555")
     assert error and "Check the session id" in message
+
+
+def test_a_kept_file_gets_a_private_download_link(backend, monkeypatch, tmp_path):
+    monkeypatch.setenv("NEXUS_API_URL", "http://nexus/")
+    error, message = call("get_download_link", session_id=SID)
+    assert error and "wasn't kept" in message
+    film = tmp_path / "film.mp4"
+    film.write_bytes(b"picture and sound")
+    backend.session.update(media_url=str(film), title="Film")
+    link = ok("get_download_link", session_id=SID)
+
+    async def open_it():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=backend.app)) as http:
+            return await http.get(link["download_link"])
+    reply = asyncio.run(open_it())
+    assert reply.content == b"picture and sound" and 'filename="Film.mp4"' in reply.headers["content-disposition"]
+    assert link["download_link"].startswith("http://nexus/d/") and "3 days" in link["tell_the_user"]
 
 
 # ── reading results ──────────────────────────────────────────────────────────

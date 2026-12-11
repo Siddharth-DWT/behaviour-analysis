@@ -85,6 +85,22 @@ def test_only_what_is_needed_is_downloaded(world, analysis, suffix):
     assert "--ignore-config" in arguments and not any("cookie" in a or "proxy" in a for a in arguments)
 
 
+def test_the_video_can_be_kept_without_being_analysed(world):
+    result = world.submit(analysis=TRANSCRIPT, save_video=True)
+    job = world.tasks[0]
+    assert job["file_path"].endswith(".mp4") and job["retain_media"] is True
+    assert world.created[0]["media_url"] == job["file_path"]                         # what a download link gives
+    assert result["analysis"]["video_analysis"] is False
+    run(job["fetch"]())
+    assert "--extract-audio" not in world.calls()[-1]
+    assert "--no-mtime" in world.calls()[-1]                                         # kept files are deleted by age
+
+
+def test_only_the_sound_is_fetched_and_dropped_when_the_video_is_not_wanted(world):
+    world.submit(analysis=AUDIO)
+    assert world.tasks[0]["retain_media"] is False and world.created[0]["media_url"] is None
+
+
 @pytest.mark.parametrize("setting, on", [
     (None, {"youtube", "facebook", "instagram", "x"}), ("", {"youtube", "facebook", "instagram", "x"}),
     ("YouTube, x", {"youtube", "x"}), ("off", set())])
@@ -213,6 +229,35 @@ def test_a_failed_download_leaves_nothing(world):
     with pytest.raises(media_fetch.MediaFetchError, match="larger than 2 GB"):
         run(world.tasks[0]["fetch"]())
     assert list(world.rec.iterdir()) == []
+
+
+def test_a_video_too_big_at_full_quality_is_fetched_smaller(world, monkeypatch):
+    world.submit(analysis=TRANSCRIPT, save_video=True)
+    monkeypatch.setattr(vs, "MAX_BYTES", 10)
+    world.behave(save="open(out, 'wb').write(b'x' * (5 if 'res:480' in ' '.join(sys.argv) else 50))")
+    run(world.tasks[0]["fetch"]())
+    assert Path(world.tasks[0]["file_path"]).read_bytes() == b"xxxxx"
+    assert [next(a for a in c if a.startswith("res:")).split(",")[0] for c in world.calls()[1:]] == ["res:1080", "res:480"]
+
+
+def test_nothing_is_fetched_onto_a_full_disk(world, monkeypatch):
+    world.submit(analysis=TRANSCRIPT)
+    monkeypatch.setattr(vs.shutil, "disk_usage", lambda path: SimpleNamespace(free=10 ** 8))
+    with pytest.raises(media_fetch.MediaFetchError, match="disk space"):
+        run(world.tasks[0]["fetch"]())
+    assert len(world.calls()) == 1 and list(world.rec.iterdir()) == []
+
+
+@pytest.mark.parametrize("link", ["https://fb.watch/AbC/", "https://files.example/a.mp3"])
+def test_a_link_that_never_answers_is_given_up_on(world, monkeypatch, link):
+    async def never(*a):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(vs, "find_video", never)
+    monkeypatch.setattr(vs, "FIND_SECONDS", 0.05)
+    monkeypatch.setattr(media_fetch, "probe", never)
+    monkeypatch.setattr(launch, "PROBE_SECONDS", 0.05)
+    with pytest.raises(HTTPException, match="too long to answer"):
+        world.submit(url=link)
 
 
 def test_one_download_at_a_time(world, monkeypatch, tmp_path):

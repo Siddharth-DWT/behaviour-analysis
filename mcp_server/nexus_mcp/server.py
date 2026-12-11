@@ -31,7 +31,7 @@ from nexus_mcp.video_sites import check, download, save_copy
 
 INSTRUCTIONS = """\
 NEXUS transcribes recordings and analyses how people spoke. Video files are fine, but only their sound is used: faces and
-body language aren't analysed here.
+body language aren't analysed here.{save_video}
 
 If the user attached a recording to the chat, or has a file you can't open by path, use get_upload_link. Don't put
 their recording on Google Drive or make it public to get it here. {video_sites}
@@ -71,6 +71,9 @@ READY_STEPS = {"entity_extraction", "knowledge_graph", "completed"}
 FINISHED = {"completed", "partial"}
 
 mcp = build_server(INSTRUCTIONS.replace(
+    "{save_video}",
+    " If the user also wants the video itself from a link, turn on save_video." if VIDEO_SITES else "",
+).replace(
     "{video_sites}",
     f"For a public {labels(VIDEO_SITES)} link use analyze_video_link, after asking whether the video is theirs or they "
     "have permission to use it." if VIDEO_SITES else "Links to video sites such as YouTube can't be used.",
@@ -265,6 +268,8 @@ async def analyze_video_link_hosted(
     url: VideoLink,
     user_confirmed_permission: PermissionGiven,
     audio_analysis: AudioAnalysis,
+    save_video: Annotated[bool, Field(
+        description="Does the user want the video file too? Fetches the full video, for get_download_link")] = False,
     title: Annotated[str, Field(description="Name for the recording; defaults to the video's title")] = "",
     meeting_type: Meeting = "internal",
     num_speakers: Speakers = None,
@@ -274,18 +279,19 @@ async def analyze_video_link_hosted(
 ) -> dict:
     """
     Have NEXUS fetch a public YouTube, Facebook, Instagram or X video and process it. Always makes a transcript.
-    Fetches only the audio. Returns a session_id without waiting.
+    Fetches only the audio unless save_video is on. Returns a session_id without waiting.
     """
     _need_permission(user_confirmed_permission)
     _need_site(url)
     started = await client().submit_link(
-        url.strip(), title=title, meeting_type=meeting_type, rights_confirmed=True,
+        url.strip(), title=title, meeting_type=meeting_type, rights_confirmed=True, save_video=save_video,
         config=_config(audio_analysis, num_speakers, language, keep_recording, key_terms),
     )
     return {
         "session_id": started["session_id"], "title": started.get("title"), "status": "processing",
         "running": {"transcript": True, "audio_analysis": audio_analysis},
-        "next": "Call get_status with this session_id until it is ready.",
+        "next": "Call get_status with this session_id until it is ready."
+                + (" Then get_download_link gives the user the video." if save_video else ""),
     }
 
 
@@ -397,6 +403,22 @@ async def list_recordings(limit: Annotated[int, Field(ge=1, le=100)] = 20) -> di
         }
         for s in await client().sessions(limit)
     ]}
+
+
+@tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+async def get_download_link(session_id: SessionId) -> dict:
+    """
+    Get a private link to download the video or recording itself. Works when NEXUS kept the file: save_video or
+    keep_recording was on, or it was uploaded in the dashboard in the last few days.
+    """
+    link = await client().create_download_link(session_id)
+    return {
+        "download_link": public_address() + link["path"],
+        "file_type": link["file_type"], "size_mb": round(link["size_bytes"] / 1_000_000, 1),
+        "valid_hours": link["valid_hours"],
+        "tell_the_user": "Give them download_link as a link to open; the download starts by itself. Whoever has the "
+                         f"link can download the file. NEXUS deletes the file after about {link['file_kept_days']} days.",
+    }
 
 
 # ── read ─────────────────────────────────────────────────────────────────────
