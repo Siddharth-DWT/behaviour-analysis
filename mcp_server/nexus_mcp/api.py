@@ -113,6 +113,15 @@ class NexusClient:
             "config": config, "retain_media": config.get("retain_media", False),
         })
 
+    async def create_upload_link(self, *, title: str, meeting_type: str, config: dict) -> dict:
+        return await self._request("POST", "/v1/upload-links", json={
+            "title": title, "meeting_type": meeting_type, "config": config,
+            "retain_media": config.get("retain_media", False),
+        })
+
+    async def upload_link(self, link_id: str) -> dict:
+        return await self._request("GET", f"/v1/upload-links/{link_id}")
+
     # ── read ─────────────────────────────────────────────────────────────────
 
     async def session(self, session_id: str) -> dict:

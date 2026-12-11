@@ -325,3 +325,11 @@ def test_a_failed_download_fails_the_session_with_its_reason(web, tmp_path):
         num_speakers=None, pool=None, org_id="o", user_id="u",
         fetch=lambda: media_fetch.download("https://a.example/x.mp3", tmp_path / "x.mp3")))
     assert "HTTP 404" in failed["error"]
+
+
+@pytest.mark.parametrize("url", ["https://youtu.be/abc?si=x", "https://www.youtube.com/watch?v=abc",
+                                 "https://m.youtube.com/shorts/abc"])
+def test_youtube_links_say_what_to_do_instead(url):
+    with pytest.raises(media_fetch.MediaFetchError, match="upload the file itself"):
+        run(media_fetch.probe(url, launch.ALLOWED_SUFFIXES))
+    assert not media_fetch._is_youtube("https://notyoutube.com/a.mp3")

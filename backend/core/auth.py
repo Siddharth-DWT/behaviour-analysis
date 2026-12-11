@@ -216,8 +216,11 @@ async def user_from_access_token(token: str) -> dict:
     Resolve an access JWT to the active user's dict (same shape as
     get_current_user). Used directly by media routes that take ?token=.
     """
-    payload = verify_access_token(token)
+    return await active_user(verify_access_token(token)["sub"])
 
+
+async def active_user(user_id: str) -> dict:
+    """The user with this id as get_current_user returns them; 401/403 when gone or deactivated."""
     from core.database import get_pool  # updated import for monolith
 
     pool = await get_pool()
@@ -227,7 +230,7 @@ async def user_from_access_token(token: str) -> dict:
                is_active, created_at, last_login_at
         FROM users WHERE id = $1
         """,
-        _uuid.UUID(payload["sub"]),
+        _uuid.UUID(user_id),
     )
     if not row:
         raise HTTPException(401, "User not found")

@@ -61,6 +61,9 @@ claude.ai in the browser can't run programs on your computer. For that, use the 
 - **Time:** a transcript or audio analysis takes a few minutes. Video analysis takes about as long as the recording.
 - **Files:** .wav .mp3 .m4a .flac .ogg .mp4 .webm, up to 2 GB. .mov, .mkv and .avi usually work for transcripts and
   audio analysis if you have ffmpeg.
+- **Files attached to a chat:** Claude gives you a private upload page that works once, for 30 minutes. The file goes
+  straight into your NEXUS account and nothing is made public. Claude can also send the file itself if you allow your
+  NEXUS address in Claude under Settings → Capabilities → network access.
 - **Links:** you can give an https link instead of a file: a direct download, or a Google Drive or Dropbox file that
   anyone with the link can open.
 - **Privacy:** the recording is deleted from the server after the analysis unless you ask to keep it. The transcript

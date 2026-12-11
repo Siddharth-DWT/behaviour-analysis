@@ -22,17 +22,20 @@ from pydantic import Field
 
 from nexus_mcp import summary
 from nexus_mcp.api import NexusError
-from nexus_mcp.app import HOSTED, build_server, client
+from nexus_mcp.app import HOSTED, build_server, client, public_address
 from nexus_mcp.media import find_recording, is_video, upload_source
 
 INSTRUCTIONS = """\
 NEXUS transcribes recordings and analyses how people spoke (audio) and looked (video).
 
-Before calling analyze_recording, know which of the three the user wants: transcript, audio analysis,
+If the user attached a recording to the chat, or has a file you can't open by path, use get_upload_link. Don't put
+their recording on Google Drive or make it public to get it here. YouTube links can't be used.
+
+Before calling analyze_recording or get_upload_link, know which of the three the user wants: transcript, audio analysis,
 video analysis. If they said "everything", turn all three on. If it isn't clear, ask. Video analysis takes
 about as long as the recording itself; a transcript or audio analysis takes a few minutes.
 
-analyze_recording returns a session_id at once. Use get_status to see when it is ready, then read the results.
+analyze_recording returns a session_id at once; get_upload_link returns an upload_id that works the same way. Use get_status to see when it is ready, then read the results.
 
 Reporting results: these are probabilistic observations with a confidence (under 0.35 is weak), measured
 against each person's own normal. Use the "meaning" text where there is one. Never present them as proof of
@@ -40,6 +43,19 @@ lying, hidden feelings or intent."""
 
 MeetingType = Literal["internal", "client_meeting", "sales_call", "interview", "podcast", "interrogation_video"]
 SessionId = Annotated[str, Field(description="The session_id from analyze_recording or list_recordings")]
+Transcript = Annotated[bool, Field(description="Does the user want the transcript?")]
+AudioAnalysis = Annotated[bool, Field(description="Does the user want voice, language and conversation analysis?")]
+VideoAnalysis = Annotated[bool, Field(
+    description="Does the user want face, body-language and gaze analysis? Video files only; slow")]
+Title = Annotated[str, Field(description="Name for the recording; defaults to the file name")]
+Meeting = Annotated[MeetingType, Field(
+    description="Sets speaker roles and what is extracted, not how behaviour is measured")]
+Speakers = Annotated[Optional[int], Field(ge=1, le=10, description="Number of speakers, if known")]
+Language = Annotated[Optional[str], Field(
+    description='Spoken language as a code such as "en" or "hi"; leave out to detect it')]
+KeepRecording = Annotated[bool, Field(
+    description="Keep the file on the NEXUS server for a few days so it can be played in the dashboard. "
+                "Off: deleted after the analysis")]
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 POLL_SECONDS = 8
@@ -98,34 +114,49 @@ def _result(session: dict, **content: Any) -> dict:
 
 # ── start ────────────────────────────────────────────────────────────────────
 
+def _check_choice(transcript: bool, audio: bool, video: bool) -> None:
+    if not (transcript or audio or video):
+        raise NexusError("Choose at least one of transcript, audio_analysis and video_analysis.")
+
+
+def _config(
+    audio: bool, video: bool, num_speakers: Optional[int], language: Optional[str], keep_recording: bool,
+) -> dict[str, Any]:
+    """The backend's config object for what the user chose."""
+    config: dict[str, Any] = {
+        "analysis": {"run_behavioural": audio or video, "run_audio": audio, "run_video": video},
+        "retain_media": keep_recording,
+    }
+    if num_speakers:
+        config["num_speakers"] = num_speakers
+    if language:
+        config["transcription"] = {"language": language}
+    return config
+
+
 @tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
 async def analyze_recording(
     ctx: Context,
     recording: Annotated[str, Field(description=RECORDING_HELP)],
-    transcript: Annotated[bool, Field(description="Does the user want the transcript?")],
-    audio_analysis: Annotated[bool, Field(
-        description="Does the user want voice, language and conversation analysis?")],
-    video_analysis: Annotated[bool, Field(
-        description="Does the user want face, body-language and gaze analysis? Video files only; slow")],
-    title: Annotated[str, Field(description="Name for the recording; defaults to the file name")] = "",
-    meeting_type: Annotated[MeetingType, Field(
-        description="Sets speaker roles and what is extracted, not how behaviour is measured")] = "internal",
-    num_speakers: Annotated[Optional[int], Field(ge=1, le=10, description="Number of speakers, if known")] = None,
-    language: Annotated[Optional[str], Field(
-        description='Spoken language as a code such as "en" or "hi"; leave out to detect it')] = None,
-    keep_recording: Annotated[bool, Field(
-        description="Keep the file on the NEXUS server for a few days so it can be played in the dashboard. "
-                    "Off: deleted after the analysis")] = False,
+    transcript: Transcript,
+    audio_analysis: AudioAnalysis,
+    video_analysis: VideoAnalysis,
+    title: Title = "",
+    meeting_type: Meeting = "internal",
+    num_speakers: Speakers = None,
+    language: Language = None,
+    keep_recording: KeepRecording = False,
 ) -> dict:
-    """Upload a recording to NEXUS and start processing it. Returns a session_id without waiting for the result."""
-    if not (transcript or audio_analysis or video_analysis):
-        raise NexusError("Choose at least one of transcript, audio_analysis and video_analysis.")
+    """
+    Start processing a recording from a link (or, on the user's own computer, a file path). Returns a session_id
+    without waiting for the result. For a file attached to the chat, use get_upload_link instead.
+    """
+    _check_choice(transcript, audio_analysis, video_analysis)
     by_link = recording.strip().lower().startswith(("https://", "http://"))
     if HOSTED and not by_link:
         raise NexusError(
-            "This NEXUS connection can't read files from a computer. Give a Google Drive, Dropbox or direct "
-            "download link that anyone with the link can open, or upload the file in the NEXUS dashboard and ask "
-            "for it here by name."
+            "This NEXUS connection can't read files from a computer or a chat. Call get_upload_link to get the "
+            "user a private, one-time upload page."
         )
     path = None if by_link else find_recording(recording)
 
@@ -136,16 +167,7 @@ async def analyze_recording(
         video_analysis = False
         notes.append("Video analysis was skipped: this is an audio file.")
 
-    analysis: dict[str, Any] = {
-        "run_behavioural": audio_analysis or video_analysis,
-        "run_audio": audio_analysis,
-        "run_video": video_analysis,
-    }
-    config: dict[str, Any] = {"analysis": analysis, "retain_media": keep_recording}
-    if num_speakers:
-        config["num_speakers"] = num_speakers
-    if language:
-        config["transcription"] = {"language": language}
+    config = _config(audio_analysis, video_analysis, num_speakers, language, keep_recording)
 
     async def progress(done: int, total: int) -> None:
         await ctx.report_progress(done, total, f"Uploading {path.name}")
@@ -186,6 +208,41 @@ async def analyze_recording(
     return result
 
 
+@tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+async def get_upload_link(
+    transcript: Transcript,
+    audio_analysis: AudioAnalysis,
+    video_analysis: VideoAnalysis,
+    title: Title = "",
+    meeting_type: Meeting = "internal",
+    num_speakers: Speakers = None,
+    language: Language = None,
+    keep_recording: KeepRecording = False,
+) -> dict:
+    """
+    Get a private, one-time link for sending a recording to NEXUS: use it when the user attached a file to the chat
+    or has it on their device. Nothing is shared publicly. Processing starts by itself once the file arrives.
+    """
+    _check_choice(transcript, audio_analysis, video_analysis)
+    link = await client().create_upload_link(
+        title=title, meeting_type=meeting_type,
+        config=_config(audio_analysis, video_analysis, num_speakers, language, keep_recording),
+    )
+    page = public_address() + link["path"]
+    return {
+        "upload_page": page,
+        "upload_id": link["id"],
+        "valid_minutes": link["valid_minutes"],
+        "if_you_have_the_file": (
+            "If the file was attached to this chat, is under 100 MB and you can run commands, try once: "
+            f'curl -sS --fail-with-body -T "<file>" "{page}/". If that fails or the network blocks it, use the page.'
+        ),
+        "otherwise": "Give the user upload_page as a link to open. They choose the file there and tell you when it's "
+                     "done. It works once, and whoever has it can use it, so show it only to them.",
+        "next": "Call get_status with upload_id.",
+    }
+
+
 # ── follow ───────────────────────────────────────────────────────────────────
 
 def _is_ready(progress: dict) -> bool:
@@ -194,12 +251,20 @@ def _is_ready(progress: dict) -> bool:
 
 @tool(annotations=READ_ONLY)
 async def get_status(
-    session_id: SessionId,
+    session_id: Annotated[str, Field(description="A session_id, or the upload_id from get_upload_link")],
     wait_seconds: Annotated[int, Field(
         ge=0, le=MAX_WAIT_SECONDS, description="Wait up to this long for it to finish before answering")] = 0,
 ) -> dict:
     """Check whether a recording has finished processing and what can be read."""
     deadline = time.monotonic() + wait_seconds
+    if session_id.startswith("up_"):
+        upload = await client().upload_link(session_id)
+        while not upload["session_id"] and (remaining := deadline - time.monotonic()) > 0:
+            await asyncio.sleep(min(POLL_SECONDS, remaining))
+            upload = await client().upload_link(session_id)
+        if not upload["session_id"]:
+            return {"upload_id": session_id, "ready": False, "status": "waiting for the file to be uploaded"}
+        session_id = upload["session_id"]
     progress = await client().progress(session_id)
     while not (_is_ready(progress) or progress.get("status") == "failed"):
         remaining = deadline - time.monotonic()

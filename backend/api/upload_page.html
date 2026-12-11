@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Upload a recording to NEXUS</title>
+<style nonce="{{nonce}}">
+  :root { color-scheme: light dark; --bg: #f6f7f9; --card: #fff; --text: #1b1f27; --dim: #5b6472; --line: #d4d9e1;
+          --accent: #2456d6; --on-accent: #fff; --bad: #b3261e; --good: #1a7f4b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #11141a; --card: #1a1f28; --text: #e8ebf0; --dim: #a2abba; --line: #333c4a;
+            --accent: #7ea2ff; --on-accent: #10131a; --bad: #ff8a80; --good: #6fd6a0; }
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px 16px;
+         background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { width: 100%; max-width: 480px; background: var(--card); border: 1px solid var(--line);
+         border-radius: 12px; padding: 28px 24px; }
+  h1 { font-size: 20px; line-height: 1.3; margin: 0 0 4px; }
+  p { margin: 0 0 16px; color: var(--dim); overflow-wrap: anywhere; }
+  strong { color: var(--text); font-weight: 600; }
+  .drop { display: block; border: 1px dashed var(--dim); border-radius: 10px; padding: 32px 16px;
+          text-align: center; cursor: pointer; }
+  .drop.over { border-color: var(--accent); border-style: solid; }
+  .drop b { display: block; font-weight: 600; }
+  .drop span { color: var(--dim); font-size: 14px; }
+  input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  input[type=file]:focus-visible + .drop { outline: 3px solid var(--accent); outline-offset: 2px; }
+  progress { width: 100%; height: 8px; accent-color: var(--accent); }
+  #status { margin: 12px 0 0; }
+  #status.bad { color: var(--bad); }
+  #status.good { color: var(--good); }
+  button { font: inherit; margin-top: 12px; padding: 10px 16px; min-height: 44px; border: 0; border-radius: 8px;
+           background: var(--accent); color: var(--on-accent); cursor: pointer; }
+  button:focus-visible { outline: 3px solid var(--text); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Upload a recording to NEXUS</h1>
+  <p id="who">Checking this link…</p>
+  <div id="pick" hidden>
+    <input type="file" id="file">
+    <label class="drop" for="file" id="drop">
+      <b>Choose a recording, or drop it here</b>
+      <span id="types"></span>
+    </label>
+  </div>
+  <progress id="bar" max="100" value="0" aria-label="Upload progress" hidden></progress>
+  <p id="status" role="status"></p>
+  <button id="again" type="button" hidden>Try again</button>
+</main>
+<script nonce="{{nonce}}">
+(() => {
+  const $ = id => document.getElementById(id);
+  const base = location.pathname.replace(/\/+$/, "");
+  let info, lastFile;
+
+  const say = (text, kind = "") => { $("status").textContent = text; $("status").className = kind; };
+  const size = n => n >= 2 ** 30 ? +(n / 2 ** 30).toFixed(1) + " GB" : Math.max(1, Math.round(n / 2 ** 20)) + " MB";
+  const wait = ms => new Promise(done => setTimeout(done, ms));
+
+  async function call(path, options) {
+    let reply;
+    try { reply = await fetch(base + path, options); }
+    catch { throw Object.assign(new Error("The connection was lost."), { retry: true }); }
+    if (reply.ok) return reply.json();
+    let detail = "";
+    try { detail = (await reply.json()).detail; } catch {}
+    throw Object.assign(new Error(typeof detail === "string" && detail ? detail : "Something went wrong. Try again."),
+                        { retry: reply.status >= 500 || reply.status === 429 });
+  }
+
+  async function patiently(action) {
+    for (let attempt = 1; ; attempt++) {
+      try { return await action(); }
+      catch (error) { if (!error.retry || attempt === 4) throw error; await wait(1500 * attempt); }
+    }
+  }
+
+  function problemWith(file) {
+    const dot = file.name.lastIndexOf(".");
+    const type = dot < 0 ? "" : file.name.slice(dot).toLowerCase();
+    if (!info.allowed.includes(type)) return `${type || "This file"} isn't supported. Use ${info.allowed.join(", ")}.`;
+    if (info.video_only && ![".mp4", ".webm"].includes(type)) return "Video analysis needs a video file (.mp4 or .webm).";
+    if (!file.size) return "This file is empty.";
+    if (file.size > info.max_bytes) return `This file is ${size(file.size)}. The limit is ${size(info.max_bytes)}.`;
+    return "";
+  }
+
+  async function send(file) {
+    const problem = problemWith(file);
+    if (problem) return say(problem, "bad");
+    lastFile = file;
+    $("pick").hidden = $("again").hidden = true;
+    $("bar").hidden = false; $("bar").value = 0;
+    addEventListener("beforeunload", warn);
+    try {
+      say(`Uploading ${file.name} (${size(file.size)}). Keep this page open.`);
+      const job = await patiently(() => call("/start", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: file.name, file_size: file.size }),
+      }));
+      for (let i = 0; i < job.total_chunks; i++) {
+        await patiently(() => {
+          const form = new FormData();
+          form.append("chunk_number", i);
+          form.append("chunk", file.slice(i * job.chunk_size, (i + 1) * job.chunk_size), "piece");
+          return call(`/piece/${job.upload_id}`, { method: "POST", body: form });
+        });
+        $("bar").value = Math.round((i + 1) / job.total_chunks * 100);
+      }
+      // Not repeated after a lost reply: the analysis may already have started.
+      await call(`/finish/${job.upload_id}`, { method: "POST" });
+      $("bar").hidden = true;
+      say("Received. Go back to Claude and say it's uploaded. You can close this page.", "good");
+    } catch (error) {
+      $("bar").hidden = true; $("again").hidden = false;
+      say(error.message, "bad");
+    } finally { removeEventListener("beforeunload", warn); }
+  }
+  const warn = event => event.preventDefault();
+
+  $("file").addEventListener("change", event => { if (event.target.files[0]) send(event.target.files[0]); event.target.value = ""; });
+  $("again").addEventListener("click", () => send(lastFile));
+  for (const type of ["dragenter", "dragover", "dragleave", "drop"]) addEventListener(type, event => {
+    event.preventDefault();
+    $("drop").classList.toggle("over", type === "dragenter" || type === "dragover");
+    if (type === "drop" && info && !$("pick").hidden && event.dataTransfer.files[0]) send(event.dataTransfer.files[0]);
+  });
+
+  call("/info").then(result => {
+    info = result;
+    $("who").replaceChildren("It goes privately into the NEXUS account of ",
+      Object.assign(document.createElement("strong"), { textContent: info.account }),
+      `. This link works once, until ${new Date(info.expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`);
+    $("types").textContent = `${info.allowed.join(" ")}, up to ${size(info.max_bytes)}`;
+    $("file").accept = info.allowed.join(",");
+    $("pick").hidden = false;
+  }).catch(error => { $("who").textContent = error.message; });
+})();
+</script>
+</body>
+</html>

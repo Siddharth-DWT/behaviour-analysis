@@ -137,6 +137,7 @@ def create_app() -> FastAPI:
     from api.team import router as team_router
     from api.chat import router as chat_router
     from api.v1 import router as v1_router
+    from api.upload_links import owner_router as links_router, public_router as link_page_router
 
     app.include_router(auth_router,     prefix="/auth")
     app.include_router(sessions_router)
@@ -145,6 +146,8 @@ def create_app() -> FastAPI:
     app.include_router(team_router,     prefix="/team")
     app.include_router(chat_router,     prefix="/chat")
     app.include_router(v1_router,       prefix="/v1")
+    app.include_router(links_router,    prefix="/v1")
+    app.include_router(link_page_router, prefix="/u")
 
     # ── Health check ─────────────────────────────────────────────────────────
     @app.get("/health", tags=["health"])

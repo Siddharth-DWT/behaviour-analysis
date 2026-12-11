@@ -20,6 +20,8 @@ fastapi = pytest.importorskip("fastapi")
 
 import api.sessions as sessions_api          # noqa: E402
 import api.uploads as uploads_api            # noqa: E402
+import api.upload_links as links_api         # noqa: E402
+import api._session_launch as launch_api     # noqa: E402
 import api.v1 as v1_api                      # noqa: E402
 import core.database as database             # noqa: E402
 import core.api_keys as api_keys             # noqa: E402
@@ -100,7 +102,32 @@ def backend(monkeypatch, tmp_path):
                "created_at": "2026-12-02" if session_type else "2026-12-01", "duration_ms": 60_000}
         return [row], 1
 
+    class Redis:
+        data: dict = {}
+
+        async def set(self, key, value, ex=None, nx=False):
+            if nx and key in self.data:
+                return None
+            self.data[key] = value
+            return True
+
+        async def get(self, key):
+            return self.data.get(key)
+
+        async def delete(self, key):
+            self.data.pop(key, None)
+
+    async def active_user(user_id):
+        return dict(USER)
+
+    monkeypatch.setattr(links_api, "active_user", active_user)
+    monkeypatch.setattr(links_api, "UPLOAD_DIR", tmp_path / "rec")
+    monkeypatch.setattr(launch_api, "create_session", create_session)
+    monkeypatch.setattr(launch_api, "update_session_status", returning(None))
+
     class Repo:
+        client = Redis()
+
         async def get_session_state(self, session_id):
             return b.state
 
@@ -124,6 +151,9 @@ def backend(monkeypatch, tmp_path):
     app.include_router(sessions_api.router)
     app.include_router(uploads_api.router, prefix="/uploads")
     app.include_router(v1_api.router, prefix="/v1")
+    app.include_router(links_api.owner_router, prefix="/v1")
+    app.include_router(links_api.public_router, prefix="/u")
+    b.app = app
     app.dependency_overrides.update({
         get_db_pool: lambda: _Pool(b),
         get_pipeline: lambda: b, get_redis_repo: lambda: Repo(),
@@ -171,7 +201,7 @@ def test_the_three_choices_have_no_default():
     schema = tools["analyze_recording"].inputSchema
     assert set(schema["required"]) == {"recording", "transcript", "audio_analysis", "video_analysis"}
     assert "ctx" not in schema["properties"]
-    assert len(tools) == 8
+    assert len(tools) == 9
 
 
 def test_upload_arrives_intact_with_its_switches(backend, audio_file, monkeypatch):
@@ -246,6 +276,30 @@ def test_bad_paths_are_explained(backend, tmp_path, name, expected):
         (tmp_path / name).write_text("x")
     error, message = start(tmp_path / name, transcript=True)
     assert error and expected in message
+
+
+# ── files attached to a chat ─────────────────────────────────────────────────
+
+def test_upload_link_from_claude_to_finished_recording(backend, monkeypatch):
+    monkeypatch.setenv("NEXUS_API_URL", "http://nexus/")
+    link = ok("get_upload_link", transcript=True, audio_analysis=False, video_analysis=False, title="Attached")
+    assert link["upload_page"].startswith("http://nexus/u/") and link["upload_page"] in link["if_you_have_the_file"]
+    assert ok("get_status", session_id=link["upload_id"])["status"] == "waiting for the file to be uploaded"
+
+    async def send():                                                      # what `curl -T call.mp4 page/` does
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=backend.app)) as http:
+            return await http.put(link["upload_page"] + "/call.mp4", content=b"the recording")
+    assert asyncio.run(send()).status_code == 200
+    assert backend.uploaded == b"the recording" and backend.job["title"] == "Attached"
+    assert backend.job["run_behavioural"] is False and backend.job["user_id"] == USER["id"]
+
+    done = ok("get_status", session_id=link["upload_id"])
+    assert done["ready"] and done["session_id"] == SID
+
+
+def test_upload_link_needs_a_choice(backend):
+    error, message = call("get_upload_link", transcript=False, audio_analysis=False, video_analysis=False)
+    assert error and "at least one" in message
 
 
 # ── following it ─────────────────────────────────────────────────────────────

@@ -61,6 +61,8 @@ def world():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, self.headers.get("X-Nexus-User-Email"), body))
+            if self.path == "/v1/upload-links":
+                return self._reply({"id": "up_1", "path": "/u/secret", "valid_minutes": 30})
             self._reply({"session_id": "new", "analysis": {"transcript": True, "audio_analysis": True,
                                                            "video_analysis": False}})
 
@@ -185,7 +187,13 @@ CHOICES = {"transcript": True, "audio_analysis": True, "video_analysis": True}
 def test_files_on_the_server_cannot_be_opened(world, path):
     before = len(world["seen"])
     error, text = asyncio.run(_call(world, _token(world), "analyze_recording", {"recording": path, **CHOICES}))
-    assert error and "link" in text and len(world["seen"]) == before
+    assert error and "get_upload_link" in text and len(world["seen"]) == before
+
+
+def test_upload_page_is_on_the_public_address_for_that_person(world):
+    error, text = asyncio.run(_call(world, _token(world), "get_upload_link", CHOICES))
+    assert not error and json.loads(text)["upload_page"] == f"{world['base']}/u/secret"      # not the private address
+    assert world["seen"][-1][:2] == ("/v1/upload-links", "ana@team.com")
 
 
 def test_a_link_is_passed_to_nexus_for_that_person(world):

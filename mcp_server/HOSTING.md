@@ -134,6 +134,7 @@ Advanced settings there, enter the same ones here. The email must match their NE
 | "No active NEXUS account for …" | Their email isn't covered by `MCP_AUTO_CREATE_ACCOUNTS` and has no NEXUS account, or the account was deactivated. |
 | "NEXUS rejected the sign-in" | The backend wasn't recreated after `MCP_SERVICE_TOKEN` was set. |
 | Signed out every day | Allow Offline Access is off on the Auth0 API. |
+| Claude can't send an attached file itself | Claude's own computer may only reach approved sites. Add your NEXUS address under Settings → Capabilities, or use the upload page it gives you. |
 | "The link opens a web page" | The file isn't shared with "anyone with the link". |
 
 **Removing someone:** block them in Auth0. Access ends when their current token expires, so keep its lifetime short on

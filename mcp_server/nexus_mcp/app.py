@@ -82,6 +82,14 @@ def build_server(instructions: str) -> FastMCP:
     )
 
 
+def public_address() -> str:
+    """Where a person's browser reaches NEXUS. Hosted, it shares this server's public address."""
+    if not HOSTED:
+        return _env("NEXUS_API_URL").rstrip("/")
+    address = urlparse(os.environ["MCP_OAUTH_AUDIENCE"].strip())
+    return f"{address.scheme}://{address.netloc}"
+
+
 def signed_in_email() -> str:
     """The caller's email from their verified Auth0 token. Never taken from tool input."""
     token = get_access_token()

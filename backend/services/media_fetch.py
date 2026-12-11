@@ -105,8 +105,19 @@ def _filename(response: httpx.Response, url: str) -> str:
     return re.split(r"[\\/]", name)[-1]
 
 
+def _is_youtube(url: str) -> bool:
+    host = (urllib.parse.urlparse(url.strip()).hostname or "").lower()
+    return any(host == site or host.endswith("." + site)
+               for site in ("youtube.com", "youtu.be", "youtube-nocookie.com"))
+
+
 async def probe(url: str, allowed_suffixes: set[str]) -> RemoteMedia:
     """Check a link before accepting the job: reachable, a supported recording, not too big."""
+    if _is_youtube(url):
+        raise MediaFetchError(
+            "YouTube links can't be used: YouTube doesn't allow its videos to be downloaded this way. "
+            "If it is your video, upload the file itself."
+        )
     url = direct_link(url)
     try:
         async with _open(url) as response:
