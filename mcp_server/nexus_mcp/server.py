@@ -53,6 +53,9 @@ Meeting = Annotated[MeetingType, Field(
 Speakers = Annotated[Optional[int], Field(ge=1, le=10, description="Number of speakers, if known")]
 Language = Annotated[Optional[str], Field(
     description='Spoken language as a code such as "en" or "hi"; leave out to detect it')]
+KeyTerms = Annotated[Optional[list[str]], Field(
+    max_length=100, description="Names and terms to expect, spelled correctly: people, companies, products. Helps "
+                                "transcription get them right; pass any the user mentions")]
 KeepRecording = Annotated[bool, Field(
     description="Keep the file on the NEXUS server for a few days so it can be played in the dashboard. "
                 "Off: deleted after the analysis")]
@@ -121,6 +124,7 @@ def _check_choice(transcript: bool, audio: bool, video: bool) -> None:
 
 def _config(
     audio: bool, video: bool, num_speakers: Optional[int], language: Optional[str], keep_recording: bool,
+    key_terms: Optional[list[str]],
 ) -> dict[str, Any]:
     """The backend's config object for what the user chose."""
     config: dict[str, Any] = {
@@ -129,8 +133,10 @@ def _config(
     }
     if num_speakers:
         config["num_speakers"] = num_speakers
-    if language:
-        config["transcription"] = {"language": language}
+    terms = [t.strip() for t in key_terms or [] if t.strip()]
+    transcription = {**({"language": language} if language else {}), **({"key_terms": terms} if terms else {})}
+    if transcription:
+        config["transcription"] = transcription
     return config
 
 
@@ -145,6 +151,7 @@ async def analyze_recording(
     meeting_type: Meeting = "internal",
     num_speakers: Speakers = None,
     language: Language = None,
+    key_terms: KeyTerms = None,
     keep_recording: KeepRecording = False,
 ) -> dict:
     """
@@ -167,7 +174,7 @@ async def analyze_recording(
         video_analysis = False
         notes.append("Video analysis was skipped: this is an audio file.")
 
-    config = _config(audio_analysis, video_analysis, num_speakers, language, keep_recording)
+    config = _config(audio_analysis, video_analysis, num_speakers, language, keep_recording, key_terms)
 
     async def progress(done: int, total: int) -> None:
         await ctx.report_progress(done, total, f"Uploading {path.name}")
@@ -217,6 +224,7 @@ async def get_upload_link(
     meeting_type: Meeting = "internal",
     num_speakers: Speakers = None,
     language: Language = None,
+    key_terms: KeyTerms = None,
     keep_recording: KeepRecording = False,
 ) -> dict:
     """
@@ -226,7 +234,7 @@ async def get_upload_link(
     _check_choice(transcript, audio_analysis, video_analysis)
     link = await client().create_upload_link(
         title=title, meeting_type=meeting_type,
-        config=_config(audio_analysis, video_analysis, num_speakers, language, keep_recording),
+        config=_config(audio_analysis, video_analysis, num_speakers, language, keep_recording, key_terms),
     )
     page = public_address() + link["path"]
     return {

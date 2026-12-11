@@ -217,6 +217,11 @@ def test_upload_arrives_intact_with_its_switches(backend, audio_file, monkeypatc
     assert backend.created["upload_config"]["analysis_scope"]["audio_analysis"] is True
 
 
+def test_expected_names_reach_the_transcriber(backend, audio_file):
+    start(audio_file, transcript=True, key_terms=["ArcOne", " Damac ", ""])
+    assert backend.job["transcription_config"] == {"key_terms": ["ArcOne", "Damac"]}
+
+
 def test_transcript_only(backend, audio_file):
     start(audio_file, transcript=True)
     assert backend.job["run_behavioural"] is False

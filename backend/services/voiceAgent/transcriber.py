@@ -36,6 +36,8 @@ from typing import Any, Optional
 from pathlib import Path
 from dotenv import load_dotenv
 
+from shared.utils.transcript_split import split_long_segments
+
 logger = logging.getLogger("nexus.voice.transcriber")
 load_dotenv(Path(__file__).parent.parent.parent / ".env")
 
@@ -475,6 +477,11 @@ class Transcriber:
                 for seg in result.get("segments", []):
                     seg["speaker"] = "Speaker_0"
                 result["speakers"] = ["Speaker_0"] if result.get("segments") else []
+
+            # One speaker talking for minutes arrives as one segment; give it
+            # timestamps along the way (all backends).
+            if result:
+                result["segments"] = split_long_segments(result.get("segments", []))
 
             # ── Fallback: compute MFCC embeddings for non-pyannote backends ──
             # pyannote sets _last_speaker_embeddings as a side-effect of diarization.
