@@ -5,29 +5,24 @@
 #   bash deploy.sh           latest code of the branch that is checked out
 #   bash deploy.sh --yes     don't ask, even if recordings are being analysed
 #
-# Stops at the first problem and says what to do. The database is backed up
-# before it is changed, and the running version keeps serving until the new one
-# is built and the database is ready. Only this project's containers are touched.
-#
-# Settings (optional): BACKUP_DIR (default ~/nexus-backups), KEEP_BACKUPS (7).
+# Stops at the first problem and says what to do. The running version keeps
+# serving until the new one is built and the database is ready. Only this
+# project's containers are touched. It does not back up the database.
 # ============================================================================
 set -Eeuo pipefail
 
 PG=behaviour-analysis-postgres
 BACKEND=behaviour-analysis-backend
 MCP=behaviour-analysis-mcp
-BACKUP_DIR="${BACKUP_DIR:-$HOME/nexus-backups}"
-KEEP_BACKUPS="${KEEP_BACKUPS:-7}"
 MIN_FREE_GB=12          # the backend image alone is about 8 GB
 ASSUME_YES=false
-STEP="starting"; OLD_COMMIT=""; BACKUP=""
+STEP="starting"; OLD_COMMIT=""
 
 step() { STEP="$1"; printf '\n\033[1m== %s\033[0m\n' "$1"; }
 die()  { printf '\n\033[31mSTOPPED while: %s\n%s\033[0m\n' "$STEP" "$1" >&2; help_after_failure; trap - ERR; exit 1; }
 
 help_after_failure() {
   [ -n "$OLD_COMMIT" ] && echo "Version before this run: $OLD_COMMIT" >&2
-  [ -n "$BACKUP" ] && echo "Database backup:         $BACKUP" >&2
   return 0
 }
 trap 'die "A command failed (line $LINENO). See the message above."' ERR
@@ -89,19 +84,6 @@ start_infrastructure() {
   docker compose up -d --wait postgres redis neo4j
 }
 
-backup_database() {
-  step "Backing up the database"
-  [ -n "$(sql "SELECT to_regclass('public.sessions')")" ] || { echo "Empty database, nothing to back up"; return; }
-  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  local file; file="$BACKUP_DIR/nexus-$(date +%Y%m%d-%H%M%S).dump"
-  (umask 077; docker exec "$PG" pg_dump -U nexus -d nexus -Fc > "$file.partial")
-  # A backup nobody can read back is no backup.
-  docker exec -i "$PG" pg_restore --list < "$file.partial" > /dev/null || die "The backup can't be read back: $file.partial"
-  mv "$file.partial" "$file"; BACKUP="$file"
-  echo "$BACKUP ($(du -h "$BACKUP" | cut -f1))"
-  { ls -1t "$BACKUP_DIR"/nexus-*.dump | tail -n "+$((KEEP_BACKUPS + 1))"; } | while read -r old; do rm -f -- "$old"; echo "Removed old backup $(basename "$old")"; done
-}
-
 wait_for() {   # wait_for "name" container seconds command...
   local name="$1" container="$2" limit="$3"; shift 3
   local waited=0
@@ -155,7 +137,6 @@ main() {
 
   confirm_no_running_analysis
   start_infrastructure
-  backup_database
 
   step "Updating the database"
   POSTGRES_CONTAINER="$PG" bash backend/scripts/run_migrations.sh
@@ -177,7 +158,6 @@ main() {
 
   printf '\n\033[32mDeployed %s (was %s)\033[0m\n' "$(git log -1 --format='%h %s')" "$OLD_COMMIT"
   echo "Database version: $(sql "SELECT max(version) FROM schema_version")"
-  [ -z "$BACKUP" ] || echo "Backup: $BACKUP"
   $with_mcp && echo "Claude connection: $(setting MCP_OAUTH_AUDIENCE)" || echo "Claude connection: off (COMPOSE_PROFILES=mcp in .env turns it on)"
 }
 
