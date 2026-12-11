@@ -495,7 +495,16 @@ def test_moments_filter_and_continue(backend):
     result = ok("get_moments", session_id=SID, signal="filler_detection",
                 speaker="ana", start_minute=1, limit=2)
     assert result["found"] == 4 and [m["from"] for m in result["moments"]] == ["1:00", "2:00"]
-    assert "minute 3.0" in result["more"]
+    assert "skip=2" in result["more"]
+    rest = ok("get_moments", session_id=SID, signal="filler_detection", start_minute=1, limit=2, skip=2)
+    assert [m["from"] for m in rest["moments"]] == ["3:00", "4:00"] and "more" not in rest
+
+
+def test_moments_at_the_same_time_can_all_be_reached(backend):
+    backend.signals = [_signal("voice", f"signal_{i}", "x", 0, 900_000) for i in range(5)]
+    seen = [m["signal"] for skip in (0, 2, 4)
+            for m in ok("get_moments", session_id=SID, limit=2, skip=skip)["moments"]]
+    assert sorted(seen) == [f"signal_{i}" for i in range(5)]
 
 
 @pytest.mark.parametrize("as_text", [True, False])

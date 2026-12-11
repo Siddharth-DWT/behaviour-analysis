@@ -106,7 +106,7 @@ def summarise(signals: Iterable[dict], names: dict[str, str]) -> dict[str, list[
 
 def moments(
     signals: Iterable[dict], names: dict[str, str], *, signal_type: str = "", speaker: str = "",
-    start_minute: float = 0, end_minute: Optional[float] = None, limit: int = 50,
+    start_minute: float = 0, end_minute: Optional[float] = None, limit: int = 50, skip: int = 0,
 ) -> dict:
     """Individual signals in time order, filtered."""
     wanted = speaker.strip().lower()
@@ -133,9 +133,11 @@ def moments(
             item["meaning"] = explanation
         matches.append((begins, item))
     matches.sort(key=lambda m: m[0])
-    result = {"found": len(matches), "moments": [item for _, item in matches[:limit]]}
-    if len(matches) > limit:
-        result["more"] = f"{len(matches) - limit} more. Continue from minute {matches[limit][0] / 60_000:.1f}."
+    # Continued by position: many signals share a start or cover the same stretch, so a time can't say where to go on.
+    shown = skip + limit
+    result = {"found": len(matches), "moments": [item for _, item in matches[skip:shown]]}
+    if len(matches) > shown:
+        result["more"] = f"{len(matches) - shown} more. To continue, repeat the call with skip={shown}."
     return result
 
 

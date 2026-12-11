@@ -467,6 +467,7 @@ async def get_moments(
     start_minute: Annotated[float, Field(ge=0)] = 0,
     end_minute: Annotated[Optional[float], Field(ge=0)] = None,
     limit: Annotated[int, Field(ge=1, le=100)] = 50,
+    skip: Annotated[int, Field(ge=0, description='Where to continue a long list: the number given in "more"')] = 0,
 ) -> dict:
     """List individual voice, language and conversation signals with timestamps, to look closely at one signal, person or stretch of time."""
     session = await _ready_session(session_id, "audio_analysis")
@@ -474,7 +475,7 @@ async def get_moments(
     signals = [s for group in by_agent.values() for s in group]
     return _result(session, **summary.moments(
         signals, names, signal_type=signal, speaker=speaker,
-        start_minute=start_minute, end_minute=end_minute, limit=limit,
+        start_minute=start_minute, end_minute=end_minute, limit=limit, skip=skip,
     ))
 
 
